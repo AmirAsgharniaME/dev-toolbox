@@ -627,7 +627,8 @@ copy_and_paste_prompt() {
     local primary_ok=0 focused_win=""
     local target_reference_block
 
-    target_reference_block=$(make_selected_target_reference_block)
+    target_reference_block=""
+    [[ "${3:-1}" == 1 ]] && target_reference_block=$(make_selected_target_reference_block)
     if [[ -n "$target_reference_block" ]]; then
         prompt+=$'\n\n'"$target_reference_block"
     fi
@@ -957,10 +958,11 @@ show_delete_branch_message() {
 
 select_prompt_target_files() {
     local selection_role="${1:-target}"
+    local selection_label="${2:-$selection_role}"
     local selected_line selected_type selected_label target_path
     local targets="" raw_selection group_label selected_file_paths=""
-    local selection_prompt="Select ${selection_role} file or Done:"
-    local manual_prompt="Enter ${selection_role} file path or choose Done:"
+    local selection_prompt="Select ${selection_label} file or Done:"
+    local manual_prompt="Enter ${selection_label} file path or choose Done:"
 
     SELECTED_TARGET_FILES=""
     if [[ "$selection_role" == "target" ]]; then
@@ -971,19 +973,20 @@ select_prompt_target_files() {
         SELECTED_SOURCE_FILE_PATHS=""
     fi
 
-    if [[ "$selection_role" == "target" && -n "$THEORY_GUIDE_INDEX" ]]; then
+    if [[ "$selection_role" == "target" && ( -n "$THEORY_GUIDE_INDEX" || "${SYNC_SELECTION:-0}" == 1 ) ]]; then
         # This is one collection session.  Each source's Enter key only
         # confirms that source and returns to the chooser; the chooser's
         # explicit Done item is the only way to finish the session.
         selected_file_paths=""
         while true; do
             local target_kind source_options
-            source_options=$(printf '%s\n' "FILEPATH.md files" "$THEORY_GUIDE_INDEX_ACTION")
+            source_options="FILEPATH.md files"
+            [[ -n "$THEORY_GUIDE_INDEX" ]] && source_options+=$'\n'"$THEORY_GUIDE_INDEX_ACTION"
             if [[ -n "$selected_file_paths$SELECTED_THEORY_SECTION_LINES" ]]; then
                 source_options+=$'\nDone'
             fi
             target_kind=$(printf '%s\n' "$source_options" |
-                rofi -dmenu -i -no-custom -p "Select target type:" -matching normal) || return 1
+                rofi -dmenu -i -no-custom -p "${SYNC_SELECTION_HEADER:-Select target type:}" -matching normal) || return 1
             case "$target_kind" in
                 "$THEORY_GUIDE_INDEX_ACTION")
                     if select_theory_guide_sections; then
@@ -995,7 +998,7 @@ select_prompt_target_files() {
                     ;;
                 "FILEPATH.md files")
                     raw_selection=$(printf '%s\n' "$FILE_MENU_LIST" |
-                        rofi -dmenu -i -no-custom -multi-select -group "$selection_role" -p "$selection_prompt" -matching normal) || return 1
+                        rofi -dmenu -i -no-custom -multi-select -group "$selection_label" -p "$selection_prompt" -matching normal) || return 1
                     [[ -n "$raw_selection" ]] || continue
                     while IFS= read -r selected_line; do
                         [[ -n "$selected_line" ]] || continue
@@ -1018,7 +1021,7 @@ select_prompt_target_files() {
         return 0
     fi
 
-    group_label="$selection_role (Group ${SELECTION_GROUP_INDEX:-1} of ${SELECTION_GROUP_COUNT:-1})"
+    group_label="$selection_label (Group ${SELECTION_GROUP_INDEX:-1} of ${SELECTION_GROUP_COUNT:-1})"
 
     if [[ -n "$FILE_PATH" ]]; then
         raw_selection=$(printf '%s\n' "$FILE_MENU_LIST" |
@@ -1053,6 +1056,49 @@ select_prompt_target_files() {
     if [[ "$selection_role" == "remove" ]]; then
         printf '%s' "$targets"
     fi
+}
+
+select_sync_entities() {
+    local SYNC_SELECTION=1 SYNC_SELECTION_HEADER="$1" SYNC_ENTITY_LABEL="${2:-target}"
+    local SELECTED_TARGET_FILES="" SELECTED_TARGET_FILE_PATHS=""
+    local SELECTED_THEORY_SECTIONS_BLOCK="" SELECTED_THEORY_SECTION_LINES=""
+    local FILE_MENU_LIST="" menu_line selected_type selected_label selected_path
+
+    while IFS= read -r menu_line; do
+        [[ -n "$menu_line" ]] || continue
+        parse_menu_line "$menu_line" selected_type selected_label selected_path
+        case "${selected_path##*/}" in README|README.md) continue ;; esac
+        FILE_MENU_LIST+="${FILE_MENU_LIST:+$'\n'}$menu_line"
+    done <<< "$SYNC_FILE_MENU_LIST"
+
+    select_prompt_target_files "target" "$SYNC_ENTITY_LABEL" || return 1
+    SYNC_SELECTED_FILES="$SELECTED_TARGET_FILE_PATHS"
+    SYNC_SELECTED_SECTIONS="$SELECTED_THEORY_SECTION_LINES"
+}
+
+make_sync_entities_block() {
+    local heading="$1" files="$2" sections="$3" path selected_line selected_index
+    local source source_file anchor
+    printf '%s\n' "$heading"
+    while IFS= read -r path; do
+        [[ -n "$path" ]] && printf '\n- File: `%s`\n' "$path"
+    done <<< "$files"
+    while IFS= read -r selected_line; do
+        [[ -n "$selected_line" ]] || continue
+        for selected_index in "${!THEORY_SECTION_MENU[@]}"; do
+            if [[ "${THEORY_SECTION_MENU[selected_index]}" == "$selected_line" ]]; then
+                source="${THEORY_SECTION_SOURCES[selected_index]}"
+                source_file="${source%%#*}"
+                anchor="${source#*#}"
+                printf '\n- Heading: `%s`\n  Level: `%s`\n  Source file: `%s`\n' \
+                    "${THEORY_SECTION_TITLES[selected_index]}" "${THEORY_SECTION_LEVELS[selected_index]}" "$source_file"
+                if [[ -n "$anchor" && "$anchor" != "$source" ]]; then
+                    printf '  Anchor: `%s`\n' "$anchor"
+                fi
+                break
+            fi
+        done
+    done <<< "$sections"
 }
 
 show_prompt_submenu() {
@@ -1237,16 +1283,35 @@ show_file_operations_menu() {
     chosen_action=$(show_prompt_submenu "File Operations:" "$SYNC_ADAPT_ACTION" "$BACKUP_FILE_ACTION" "$RESTORE_FILE_ACTION") || return 0
     case "$chosen_action" in
         "$SYNC_ADAPT_ACTION")
-            local source_paths
+            local SYNC_FILE_MENU_LIST="$FILE_MENU_LIST" SYNC_SELECTED_FILES="" SYNC_SELECTED_SECTIONS=""
+            local target_files target_sections reference_files reference_sections sync_prompt
             SELECTION_SUMMARY=""; SELECTION_GROUP_COUNT=2; SELECTION_GROUP_INDEX=1
-            select_prompt_target_files "target" || return 0
-            file_path="$SELECTED_TARGET_FILES"
-            SELECTION_SUMMARY=$(make_target_selection_summary "target (Group 1 of 2)")
+            select_sync_entities "Select Target Entity/Entities (To Be Updated)" "target" || return 0
+            target_files="$SYNC_SELECTED_FILES"; target_sections="$SYNC_SELECTED_SECTIONS"
             SELECTION_GROUP_INDEX=2
-            select_prompt_target_files "source" || return 0
-            source_paths="$SELECTED_TARGET_FILES"
-            SELECTION_SUMMARY+="; source (Group 2 of 2): $source_paths"
-            copy_and_paste_prompt "Please update and sync the selected target files and/or Theory Guide section ranges based on the interface and changes introduced in the selected source files."
+            select_sync_entities "Select Reference Entity/Entities (Read-Only)" "reference" || return 0
+            reference_files="$SYNC_SELECTED_FILES"; reference_sections="$SYNC_SELECTED_SECTIONS"
+            [[ -n "$target_files$target_sections" && -n "$reference_files$reference_sections" ]] || return 0
+            SELECTION_SUMMARY="Target entities selected; read-only reference entities selected"
+            sync_prompt=$(make_sync_entities_block 'Target Entities — To Be Updated' "$target_files" "$target_sections")
+            sync_prompt+=$'\n\n'"$(make_sync_entities_block 'Reference Entities — Read-Only' "$reference_files" "$reference_sections")"
+            sync_prompt+=$'\n\n'$(cat <<'PROMPT'
+Synchronization Instructions:
+1. Treat all Reference Entities as read-only and authoritative for this synchronization task.
+2. Compare the relevant information in the references with the selected Target Entities.
+3. Update the targets based on the references. Modify only the selected Target Entities to bring them into alignment with the references.
+4. Never edit, rewrite, reformat, or otherwise modify any reference entity.
+5. If a target overlaps any reference entity, do not modify the overlapping reference content; ask for clarification if the requested synchronization requires changing it.
+6. For target files, edit the selected files directly.
+7. For target sections, edit only the selected section ranges in `Theory_Guide.md`; do not modify unrelated sections.
+8. Treat `Theory_Guide_Sections.md` as an index only. Locate each selected section in `Theory_Guide.md` by its exact heading and anchor, and inspect or edit only that heading's range, ending immediately before the next heading of the same or higher level.
+9. If multiple targets or references are selected, preserve their associations and avoid applying unrelated reference information to a target.
+10. Preserve existing project conventions, formatting, and LaTeX notation standards where applicable.
+11. Do not inspect, read, edit, or update any file named README or README.md.
+12. Do not embed full file contents or section bodies in this prompt.
+PROMPT
+)
+            copy_and_paste_prompt "$sync_prompt" 1 0
             ;;
         "$BACKUP_FILE_ACTION")
             select_prompt_target_files || return 0

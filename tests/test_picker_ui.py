@@ -549,19 +549,226 @@ class PromptOutputTests(unittest.TestCase):
         output = self.run_prompt('', root_files=['MD | Readme | README.md'])
         self.assertIn('Selected files: Readme file in the path: `README.md`.', output)
 
-    def test_multi_file_multiple_groups_keep_target_and_source_separate(self):
-        output = self.run_prompt('14. Sync / Adapt with another file...', groups=[
-            ['MD | Readme | README.md', 'PY | Picker UI | prompt_picker/picker_ui.py'],
-            ['SH | Picker Script | prompt_picker/prompt_picker.sh']])
-        self.assertIn('sync README.md And prompt_picker/picker_ui.py', output)
-        self.assertIn('based on the interface and changes introduced in prompt_picker/prompt_picker.sh',
-                      output)
-
     def test_clipboard_failure_still_prints_prompt_and_reports_error(self):
         output = self.run_prompt('Create', with_inventory=False,
                                  clipboard_fails=True, expected_return=1,
                                  expected_error='Could not copy the prompt to the clipboard.')
         self.assertIn('STATE.md', output)
+
+
+class SyncFlowTests(unittest.TestCase):
+    script = Path(__file__).resolve().parents[1] / 'prompt_picker' / 'prompt_picker.sh'
+
+    @staticmethod
+    def menu_title(request):
+        args = request['arguments']
+        return args[args.index('-p') + 1] if '-p' in args else ''
+
+    def chooser_requests(self, requests, title):
+        return [request for request in requests if self.menu_title(request) == title]
+
+    def prompt_blocks(self, output):
+        target_heading = 'Target Entities — To Be Updated'
+        reference_heading = 'Reference Entities — Read-Only'
+        self.assertIn(target_heading, output)
+        self.assertIn(reference_heading, output)
+        self.assertLess(output.index(target_heading), output.index(reference_heading))
+        target_block = output.split(target_heading, 1)[1].split(reference_heading, 1)[0]
+        reference_block = output.split(reference_heading, 1)[1].split(
+            'Synchronization Instructions:', 1)[0]
+        return target_block, reference_block
+
+    def run_sync(self, target_choices, reference_choices, target_files=(),
+                 target_sections=(), reference_files=(), reference_sections=()):
+        with tempfile.TemporaryDirectory(prefix='picker-sync-test-') as directory:
+            root = Path(directory)
+            (root / 'FILEPATH.md').write_text(
+                'CPP | First | first.cpp\nCPP | Second | second.cpp\n'
+                'MD | Hidden | nested/README.md\n')
+            (root / 'Theory_Guide_Sections.md').write_text(
+                '| Section Title | Level |\n| --- | --- |\n'
+                '| [Alpha](Theory_Guide.md#alpha) | H2 |\n'
+                '| [Beta](Theory_Guide.md#beta) | H3 |\n')
+            (root / 'Theory_Guide.md').write_text(
+                '## Alpha\nSECRET SECTION BODY\n\n### Beta\nSECRET NESTED BODY\n')
+            (root / 'first.cpp').write_text('SECRET FILE BODY')
+            (root / 'second.cpp').write_text('SECOND SECRET BODY')
+            shutil.copyfile(self.script, root / 'prompt_picker.sh')
+            shutil.copyfile(self.script.with_name('picker_ui.py'), root / 'picker_ui.py')
+            bindir = root / 'bin'
+            bindir.mkdir()
+            clipboard = bindir / 'xclip'
+            clipboard.write_text('#!/bin/sh\ncat >/dev/null\n')
+            clipboard.chmod(0o755)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            socket_path = str(root / 'menu.sock')
+            server.bind(socket_path)
+            server.listen(1)
+            server.settimeout(.2)
+            stopped = threading.Event()
+            requests = []
+            errors = []
+            state = {'stage': '', 'target_index': 0, 'reference_index': 0, 'prompts': 0}
+
+            def choose(items, needles):
+                return '\n'.join(item for item in items
+                                 if any(needle in item for needle in needles))
+
+            def serve():
+                while not stopped.is_set():
+                    try:
+                        connection, _ = server.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        return
+                    with connection:
+                        request = json.loads(connection.makefile('rb').readline())
+                        requests.append(request)
+                        title = self.menu_title(request)
+                        if title == 'Select File or Action:':
+                            answer = '2. Prompts'
+                        elif title == 'Prompts:':
+                            state['prompts'] += 1
+                            answer = '9. File Operations' if state['prompts'] == 1 else ''
+                        elif title == 'File Operations:':
+                            answer = 'Sync'
+                        elif title == 'Select Target Entity/Entities (To Be Updated)':
+                            state['stage'] = 'target'
+                            answer = target_choices[state['target_index']]
+                            state['target_index'] += 1
+                        elif title == 'Select Reference Entity/Entities (Read-Only)':
+                            state['stage'] = 'reference'
+                            answer = reference_choices[state['reference_index']]
+                            state['reference_index'] += 1
+                        elif title == 'Select target file or Done:':
+                            answer = choose(request['items'], target_files)
+                        elif title == 'Select reference file or Done:':
+                            answer = choose(request['items'], reference_files)
+                        elif title == 'Select section(s) or Done:':
+                            needles = (target_sections if state['stage'] == 'target'
+                                       else reference_sections)
+                            answer = choose(request['items'], needles)
+                        elif title == 'Prompt action:':
+                            answer = 'Generate prompt'
+                        else:
+                            errors.append(title)
+                            answer = ''
+                        connection.sendall((json.dumps({'value': answer}) + '\n').encode())
+                        if title == 'Prompt action:':
+                            return
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            environment = os.environ.copy()
+            environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=socket_path,
+                               PICKER_GENERATION='sync-test', PATH=str(bindir) + ':' + environment['PATH'])
+            try:
+                process = subprocess.run(['bash', str(root / 'prompt_picker.sh')], cwd=root,
+                                         env=environment, capture_output=True, text=True, timeout=10)
+            finally:
+                stopped.set()
+                server.close()
+                thread.join(timeout=1)
+            self.assertFalse(errors)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            return requests, process.stdout
+
+    def test_target_file_then_reference_section(self):
+        requests, output = self.run_sync(
+            ['FILEPATH.md files', 'Done'],
+            ['Theory Guide Sections', 'Done'],
+            target_files=['first.cpp'],
+            reference_sections=['Alpha'])
+        target_block, reference_block = self.prompt_blocks(output)
+        self.assertIn('first.cpp', target_block)
+        self.assertNotIn('Alpha', target_block)
+        self.assertIn('Heading: `Alpha`', reference_block)
+        self.assertIn('Level: `H2`', reference_block)
+        self.assertIn('Source file: `Theory_Guide.md`', reference_block)
+        self.assertIn('Anchor: `alpha`', reference_block)
+        self.assertNotIn('first.cpp', reference_block)
+        self.assertIn('Update the targets based on the references.', output)
+        self.assertIn('Never edit, rewrite, reformat, or otherwise modify any reference entity.',
+                      output)
+        self.assertNotIn('SECRET', output)
+        titles = [self.menu_title(request) for request in requests]
+        self.assertLess(titles.index('Select Target Entity/Entities (To Be Updated)'),
+                        titles.index('Select Reference Entity/Entities (Read-Only)'))
+        target_choosers = self.chooser_requests(
+            requests, 'Select Target Entity/Entities (To Be Updated)')
+        self.assertNotIn('Done', target_choosers[0]['items'])
+        self.assertIn('Done', target_choosers[1]['items'])
+        reference_choosers = self.chooser_requests(
+            requests, 'Select Reference Entity/Entities (Read-Only)')
+        self.assertNotIn('Done', reference_choosers[0]['items'])
+        self.assertIn('Done', reference_choosers[1]['items'])
+        file_request = self.chooser_requests(requests, 'Select target file or Done:')[0]
+        self.assertFalse(any('README' in item for item in file_request['items']))
+
+    def test_multiple_targets_then_multiple_references(self):
+        requests, output = self.run_sync(
+            ['FILEPATH.md files', 'Theory Guide Sections', 'Done'],
+            ['FILEPATH.md files', 'Theory Guide Sections', 'Done'],
+            target_files=['first.cpp', 'second.cpp'],
+            target_sections=['Beta'],
+            reference_files=['second.cpp'],
+            reference_sections=['Alpha'])
+        target_block, reference_block = self.prompt_blocks(output)
+        for needle in ('first.cpp', 'second.cpp', 'Heading: `Beta`', 'Level: `H3`',
+                       'Anchor: `beta`'):
+            self.assertIn(needle, target_block)
+        self.assertNotIn('Alpha', target_block)
+        self.assertIn('second.cpp', reference_block)
+        self.assertIn('Heading: `Alpha`', reference_block)
+        self.assertIn('Anchor: `alpha`', reference_block)
+        self.assertNotIn('Beta', reference_block)
+        self.assertNotIn('first.cpp', reference_block)
+        self.assertNotIn('SECRET', output)
+        self.assertIn('If multiple targets or references are selected, preserve their associations',
+                      output)
+        self.assertIn('do not modify the overlapping reference content', output)
+        reference_file_request = self.chooser_requests(
+            requests, 'Select reference file or Done:')[0]
+        self.assertFalse(any('README' in item for item in reference_file_request['items']))
+
+    def test_empty_target_selection_cannot_proceed(self):
+        requests, output = self.run_sync([''], ['Theory Guide Sections', 'Done'])
+        self.assertEqual(output.strip(), '')
+        titles = [self.menu_title(request) for request in requests]
+        self.assertNotIn('Prompt action:', titles)
+        target_choosers = self.chooser_requests(
+            requests, 'Select Target Entity/Entities (To Be Updated)')
+        self.assertNotIn('Done', target_choosers[0]['items'])
+
+    def test_empty_reference_selection_cannot_proceed(self):
+        requests, output = self.run_sync(
+            ['FILEPATH.md files', 'Done'], [''],
+            target_files=['first.cpp'])
+        self.assertEqual(output.strip(), '')
+        titles = [self.menu_title(request) for request in requests]
+        self.assertNotIn('Prompt action:', titles)
+        reference_choosers = self.chooser_requests(
+            requests, 'Select Reference Entity/Entities (Read-Only)')
+        self.assertNotIn('Done', reference_choosers[0]['items'])
+
+    def test_separate_sync_runs_keep_selections_isolated(self):
+        _, first_output = self.run_sync(
+            ['FILEPATH.md files', 'Done'], ['Theory Guide Sections', 'Done'],
+            target_files=['first.cpp'], reference_sections=['Alpha'])
+        _, second_output = self.run_sync(
+            ['FILEPATH.md files', 'Done'], ['Theory Guide Sections', 'Done'],
+            target_files=['second.cpp'], reference_sections=['Beta'])
+        first_target, first_reference = self.prompt_blocks(first_output)
+        second_target, second_reference = self.prompt_blocks(second_output)
+        self.assertIn('first.cpp', first_target)
+        self.assertNotIn('second.cpp', first_target)
+        self.assertIn('Alpha', first_reference)
+        self.assertNotIn('Beta', first_reference)
+        self.assertIn('second.cpp', second_target)
+        self.assertNotIn('first.cpp', second_target)
+        self.assertIn('Beta', second_reference)
+        self.assertNotIn('Alpha', second_reference)
 
 
 if __name__ == '__main__':

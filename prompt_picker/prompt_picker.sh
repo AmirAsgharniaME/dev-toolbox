@@ -1101,9 +1101,194 @@ make_sync_entities_block() {
     done <<< "$sections"
 }
 
+# TSV columns: id, base64 category, base64 name, targets, target source, references,
+# reference source, base64 body. Disabled sources use a dash.
+custom_prompt_storage() {
+    CUSTOM_PROMPT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/prompt-picker"
+    CUSTOM_PROMPT_DB="$CUSTOM_PROMPT_DIR/custom-prompts.tsv"
+    local utility
+    for utility in base64 flock mktemp mv; do
+        if ! command -v "$utility" >/dev/null 2>&1; then
+            report_prompt_error "Custom prompts require $utility."
+            return 1
+        fi
+    done
+}
+
+load_custom_prompts() {
+    local id category64 name64 targets target_source references reference_source body64 extra category name
+    CUSTOM_IDS=(); CUSTOM_CATEGORIES=(); CUSTOM_NAMES=(); CUSTOM_RECORDS=()
+    custom_prompt_storage || return 1
+    [[ -f "$CUSTOM_PROMPT_DB" ]] || return 0
+    while IFS=$'\t' read -r id category64 name64 targets target_source references reference_source body64 extra; do
+        if [[ -z "$body64" && -z "$extra" ]]; then
+            body64="$reference_source"; reference_source="$references"; references="$target_source"
+            target_source="$targets"; targets="$name64"; name64="$category64"; category64="SW1wb3J0ZWQ="
+        fi
+        [[ -n "$id" && -n "$category64" && -n "$name64" && -n "$body64" && -z "$extra" ]] || { report_prompt_error "Invalid saved prompt record."; return 1; }
+        category=$(printf '%s' "$category64" | base64 -d) && name=$(printf '%s' "$name64" | base64 -d) || { report_prompt_error "Invalid saved prompt name or category."; return 1; }
+        [[ -n "$category" && -n "$name" && "$category$name" != *$'\n'* ]] || { report_prompt_error "Invalid saved prompt name or category."; return 1; }
+        CUSTOM_IDS+=("$id"); CUSTOM_CATEGORIES+=("$category"); CUSTOM_NAMES+=("$name")
+        CUSTOM_RECORDS+=("$id"$'\t'"$category64"$'\t'"$name64"$'\t'"$targets"$'\t'"$target_source"$'\t'"$references"$'\t'"$reference_source"$'\t'"$body64")
+    done < "$CUSTOM_PROMPT_DB"
+}
+
+list_prompt_categories() {
+    PROMPT_CATEGORIES=("$AGENTS_PROMPTS_ACTION" "$FILEPATH_PROMPTS_ACTION" "$STATE_PROMPTS_ACTION" "$AGENT_REPORT_PROMPTS_ACTION" "$TASK_PLAN_PROMPTS_ACTION" "$MARKDOWN_PROMPTS_ACTION" "$CPP_PROMPTS_ACTION" "$CFD_PROMPTS_ACTION" "$FILE_OPERATIONS_PROMPTS_ACTION" "$THEORY_GUIDE_PROMPTS_ACTION")
+    local category existing found
+    for category in "${CUSTOM_CATEGORIES[@]}"; do
+        found=0
+        for existing in "${PROMPT_CATEGORIES[@]}"; do [[ "$category" == "$existing" ]] && found=1 && break; done
+        ((found)) || PROMPT_CATEGORIES+=("$category")
+    done
+}
+
+add_custom_prompt() {
+    local name body category placement existing category_label has_targets=No has_references=No target_source=- reference_source=-
+    local encoded_category encoded_name encoded_body temporary identifier lock_fd
+    load_custom_prompts || return 1
+    list_prompt_categories
+    placement=$(printf '%s\n' "Existing Category" "New Category" | rofi -dmenu -i -no-custom -p "Category Placement:" -matching normal) || return 0
+    case "$placement" in
+        "Existing Category")
+            category=$(printf '%s\n' "${PROMPT_CATEGORIES[@]}" | rofi -dmenu -i -no-custom -p "Select Category:" -matching normal) || return 0
+            local valid=0
+            for existing in "${PROMPT_CATEGORIES[@]}"; do [[ "$category" == "$existing" ]] && valid=1 && break; done
+            ((valid)) || return 0
+            ;;
+        "New Category")
+            category=$(rofi -dmenu -i -p "Category Name:" -matching normal </dev/null) || return 0
+            category=$(trim_input "$category")
+            if [[ -z "$category" || "$category" == *[[:cntrl:]]* || "${category,,}" == "add prompt" ]]; then
+                report_prompt_error "Category Name must be non-empty and contain no control characters."
+                return 0
+            fi
+            for existing in "${PROMPT_CATEGORIES[@]}"; do
+                category_label="$existing"
+                [[ "$existing" == [0-9]*'. '* ]] && category_label="${existing#*. }"
+                if [[ "${category,,}" == "${existing,,}" || "${category,,}" == "${category_label,,}" ]]; then
+                    report_prompt_error "That category already exists; select Existing Category."
+                    return 0
+                fi
+            done
+            ;;
+        *) return 0 ;;
+    esac
+    name=$(rofi -dmenu -i -p "Prompt Name:" -matching normal </dev/null) || return 0
+    [[ -n "$(trim_input "$name")" && "$name" != *$'\n'* ]] || { report_prompt_error "Prompt Name is required and must be one line."; return 0; }
+    body=$(rofi -dmenu -multiline -p "Prompt Body:" </dev/null && printf '\034') || return 0
+    [[ "$body" == *$'\034' ]] || return 0
+    body="${body%$'\034'}"
+    # The menu client adds one newline after its response.
+    [[ "$body" == *$'\n' ]] || return 0
+    body="${body%$'\n'}"
+    [[ -n "$(trim_input "$body")" ]] || { report_prompt_error "Prompt Body is required."; return 0; }
+    has_targets=$(printf '%s\n' Yes No | rofi -dmenu -i -no-custom -p "Has Targets?:" -matching normal) || return 0
+    case "$has_targets" in Yes|No) ;; *) return 0 ;; esac
+    if [[ "$has_targets" == Yes ]]; then
+        target_source=$(printf '%s\n' FILEPATH.md Theory_Guide_Sections.md Both | rofi -dmenu -i -no-custom -p "Target Source:" -matching normal) || return 0
+        case "$target_source" in FILEPATH.md|Theory_Guide_Sections.md|Both) ;; *) return 0 ;; esac
+    fi
+    has_references=$(printf '%s\n' Yes No | rofi -dmenu -i -no-custom -p "Has References?:" -matching normal) || return 0
+    case "$has_references" in Yes|No) ;; *) return 0 ;; esac
+    if [[ "$has_references" == Yes ]]; then
+        reference_source=$(printf '%s\n' FILEPATH.md Theory_Guide_Sections.md Both | rofi -dmenu -i -no-custom -p "Reference Source:" -matching normal) || return 0
+        case "$reference_source" in FILEPATH.md|Theory_Guide_Sections.md|Both) ;; *) return 0 ;; esac
+    fi
+    encoded_category=$(printf '%s' "$category" | base64 -w 0) && encoded_name=$(printf '%s' "$name" | base64 -w 0) && encoded_body=$(printf '%s' "$body" | base64 -w 0) || { report_prompt_error "Could not encode saved prompt."; return 1; }
+    (umask 077; mkdir -p -- "$CUSTOM_PROMPT_DIR") || { report_prompt_error "Could not create custom prompt configuration directory."; return 1; }
+    exec {lock_fd}>"$CUSTOM_PROMPT_DIR/.lock" || { report_prompt_error "Could not lock custom prompts."; return 1; }
+    flock -x "$lock_fd" || { exec {lock_fd}>&-; report_prompt_error "Could not lock custom prompts."; return 1; }
+    while true; do
+        temporary=$(mktemp "$CUSTOM_PROMPT_DIR/.custom-prompt.XXXXXXXXXXXX") || { exec {lock_fd}>&-; report_prompt_error "Could not create temporary custom prompt file."; return 1; }
+        identifier=${temporary##*.custom-prompt.}
+        if [[ ! -f "$CUSTOM_PROMPT_DB" ]] || ! awk -F '\t' -v id="$identifier" '$1 == id { found=1 } END { exit !found }' "$CUSTOM_PROMPT_DB"; then break; fi
+        rm -f -- "$temporary"
+    done
+    if { [[ ! -e "$CUSTOM_PROMPT_DB" ]] || awk -F '\t' 'BEGIN { OFS="\t" } NF == 7 { print $1, "SW1wb3J0ZWQ=", $2, $3, $4, $5, $6, $7; next } NF == 8 { print; next } { exit 1 }' "$CUSTOM_PROMPT_DB"; } > "$temporary" &&
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$identifier" "$encoded_category" "$encoded_name" "$has_targets" "$target_source" "$has_references" "$reference_source" "$encoded_body" >> "$temporary" &&
+        mv -f -- "$temporary" "$CUSTOM_PROMPT_DB"; then
+        exec {lock_fd}>&-
+        return 2
+    else
+        rm -f -- "$temporary"
+        exec {lock_fd}>&-
+        report_prompt_error "Could not save custom prompt."
+        return 1
+    fi
+}
+
+select_custom_entities() {
+    local role="$1" configured="$2" options choice raw line type label path status
+    local SELECTED_TARGET_FILES="" SELECTED_TARGET_FILE_PATHS="" SELECTED_THEORY_SECTIONS_BLOCK="" SELECTED_THEORY_SECTION_LINES=""
+    local files=""
+    while true; do
+        options=""
+        [[ "$configured" == FILEPATH.md || "$configured" == Both ]] && [[ -n "$FILE_PATH" ]] && options="FILEPATH.md files"
+        if [[ ( "$configured" == Theory_Guide_Sections.md || "$configured" == Both ) && -n "$THEORY_GUIDE_INDEX" ]]; then
+            options+="${options:+$'\n'}$THEORY_GUIDE_INDEX_ACTION"
+        fi
+        if [[ -z "$options" ]]; then
+            report_prompt_error "No configured $role source is available in this project."
+            return 1
+        fi
+        [[ -n "$files$SELECTED_THEORY_SECTION_LINES" ]] && options+=$'\nDone'
+        choice=$(printf '%s\n' "$options" | rofi -dmenu -i -no-custom -p "Select $role type:" -matching normal) || return 1
+        case "$choice" in
+            "FILEPATH.md files")
+                [[ "$configured" == FILEPATH.md || "$configured" == Both ]] && [[ -n "$FILE_PATH" ]] || return 1
+                raw=$(printf '%s\n' "$FILE_MENU_LIST" | rofi -dmenu -i -no-custom -multi-select -group "$role" -p "Select $role file or Done:" -matching normal) || return 1
+                while IFS= read -r line; do
+                    [[ -n "$line" ]] || continue
+                    parse_menu_line "$line" type label path
+                    [[ -n "$path" ]] || continue
+                    case $'\n'"$files"$'\n' in *$'\n'"$path"$'\n'*) ;; *) files+="${files:+$'\n'}$path" ;; esac
+                done <<< "$raw"
+                ;;
+            "$THEORY_GUIDE_INDEX_ACTION")
+                [[ "$configured" == Theory_Guide_Sections.md || "$configured" == Both ]] && [[ -n "$THEORY_GUIDE_INDEX" ]] || return 1
+                if select_theory_guide_sections; then :; else status=$?; ((status == 2)) || return 1; fi
+                ;;
+            Done) [[ -n "$files$SELECTED_THEORY_SECTION_LINES" ]] || continue; break ;;
+            *) return 1 ;;
+        esac
+    done
+    CUSTOM_SELECTED_FILES="$files"
+    CUSTOM_SELECTED_SECTIONS="$SELECTED_THEORY_SECTION_LINES"
+}
+
+run_saved_prompt() {
+    local selected_id="$1" id category64 name64 targets target_source references reference_source body64 body block="" index selected=-1
+    local target_files="" target_sections="" reference_files="" reference_sections=""
+    load_custom_prompts || return 0
+    for index in "${!CUSTOM_IDS[@]}"; do [[ "${CUSTOM_IDS[index]}" == "$selected_id" ]] && selected="$index" && break; done
+    ((selected >= 0)) || return 0
+    IFS=$'\t' read -r id category64 name64 targets target_source references reference_source body64 <<< "${CUSTOM_RECORDS[selected]}"
+    body=$(printf '%s' "$body64" | base64 -d && printf '\034') || { report_prompt_error "Invalid custom prompt body."; return 0; }
+    body="${body%$'\034'}"
+    if [[ "$targets" == Yes ]]; then
+        select_custom_entities targets "$target_source" || return 0
+        target_files="$CUSTOM_SELECTED_FILES"; target_sections="$CUSTOM_SELECTED_SECTIONS"
+        block=$(make_sync_entities_block "Editable targets (process according to the saved prompt body):" "$target_files" "$target_sections")
+    fi
+    if [[ "$references" == Yes ]]; then
+        select_custom_entities references "$reference_source" || return 0
+        reference_files="$CUSTOM_SELECTED_FILES"; reference_sections="$CUSTOM_SELECTED_SECTIONS"
+        [[ -n "$block" ]] && block+=$'\n\n'
+        block+="$(make_sync_entities_block "Read-only references (do not modify):" "$reference_files" "$reference_sections")"
+    fi
+    if [[ -n "$target_sections$reference_sections" ]]; then
+        block+=$'\n\nTreat `Theory_Guide_Sections.md` as an index only. Locate each selected heading and anchor in `Theory_Guide.md`; restrict inspection or editing to its section range, ending before the next heading of the same or higher level. When parent and nested sections overlap, respect the explicit boundaries and process the overlap only once.'
+    fi
+    [[ -n "$block" ]] && body+=$'\n\n'"$block"
+    local SELECTION_SUMMARY="" PROMPT_IDENTITY="${CUSTOM_CATEGORIES[selected]} > ${CUSTOM_NAMES[selected]}"
+    copy_and_paste_prompt "$body" 1 0
+}
+
 show_prompt_submenu() {
-    local prompt="$1"
+    local prompt="$1" selected index
     shift
+    local -a entries=("$@") saved_ids=()
 
     if [[ -n "${PROMPT_CATEGORY:-}" ]]; then
         PROMPT_IDENTITY="$PROMPT_CATEGORY > $prompt"
@@ -1111,14 +1296,31 @@ show_prompt_submenu() {
         PROMPT_IDENTITY="$prompt"
     fi
 
-    printf '%s\n' "$@" |
-        rofi -dmenu -i -no-custom -p "$prompt" -matching fuzzy
+    load_custom_prompts || return 1
+    for index in "${!CUSTOM_IDS[@]}"; do
+        if [[ "${CUSTOM_CATEGORIES[index]}" == "$PROMPT_CATEGORY" ]]; then
+            entries+=("${CUSTOM_NAMES[index]}")
+            saved_ids+=("${CUSTOM_IDS[index]}")
+        fi
+    done
+    if ((${#saved_ids[@]} == 0)); then
+        printf '%s\n' "${entries[@]}" | rofi -dmenu -i -no-custom -p "$prompt" -matching fuzzy
+        return
+    fi
+    selected=$(printf '%s\n' "${entries[@]}" | rofi -dmenu -i -no-custom -format i -p "$prompt" -matching fuzzy) || return 1
+    [[ "$selected" =~ ^[0-9]+$ ]] && ((selected < ${#entries[@]})) || return 1
+    if ((selected < $#)); then
+        printf '%s\n' "${entries[selected]}"
+    else
+        printf '\034%s\n' "${saved_ids[selected - $#]}"
+    fi
 }
 
 show_agents_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "AGENTS.md:" "$AGENTS_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     case "$chosen_action" in
         "$AGENTS_ACTION") copy_and_paste_prompt "$(make_agents_prompt)"; return 2 ;;
         *) return 0 ;;
@@ -1129,6 +1331,7 @@ show_filepath_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "FILEPATH.md:" "$LIST_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     [[ "$chosen_action" == "$LIST_ACTION" ]] || return 0
     copy_and_paste_prompt "$(make_list_prompt)"
     return 2
@@ -1138,6 +1341,7 @@ show_state_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "STATE.md:" "$CREATE_STATE_ACTION" "$STATE_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     case "$chosen_action" in
         "$CREATE_STATE_ACTION") copy_and_paste_prompt "$(make_create_state_prompt)"; return 2 ;;
         "$STATE_ACTION") copy_and_paste_prompt "$(make_state_update_prompt)"; return 2 ;;
@@ -1149,6 +1353,7 @@ show_agent_report_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "AGENT_REPORT.md:" "$CREATE_AGENT_REPORT_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     [[ "$chosen_action" == "$CREATE_AGENT_REPORT_ACTION" ]] || return 0
     copy_and_paste_prompt "$(make_agent_report_prompt)"
     return 2
@@ -1158,6 +1363,7 @@ show_task_plan_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "TASK_PLAN.md:" "$CREATE_TASK_PLAN_ACTION" "$EXEC_TASK_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     case "$chosen_action" in
         "$CREATE_TASK_PLAN_ACTION") copy_and_paste_prompt "$(make_task_plan_prompt)"; return 2 ;;
         "$EXEC_TASK_ACTION") copy_and_paste_prompt "$(make_exec_task_prompt)"; return 2 ;;
@@ -1169,6 +1375,7 @@ show_theory_guide_sections_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "Theory Guide Sections:" "$CREATE_THEORY_GUIDE_SECTIONS_ACTION" "$UPDATE_THEORY_GUIDE_SECTIONS_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     case "$chosen_action" in
         "$CREATE_THEORY_GUIDE_SECTIONS_ACTION") copy_and_paste_prompt "$(make_theory_guide_sections_prompt)"; return 2 ;;
         "$UPDATE_THEORY_GUIDE_SECTIONS_ACTION") copy_and_paste_prompt "$(make_update_theory_guide_sections_prompt)"; return 2 ;;
@@ -1181,6 +1388,7 @@ show_markdown_prompts_menu() {
     local file_path
 
     chosen_action=$(show_prompt_submenu "Markdown:" "$FIX_MARKDOWN_ACTION" "$SCIENTIFIC_COPY_EDITOR_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     case "$chosen_action" in
         "$FIX_MARKDOWN_ACTION")
             select_prompt_target_files || return 0
@@ -1205,6 +1413,7 @@ show_cpp_prompts_menu() {
     local file_path
 
     chosen_action=$(show_prompt_submenu "C++:" "$FIX_COMPILER_ACTION" "$REFACTOR_ACTION" "$REWRITE_ACTION" "$CLASS_PIPELINE_ACTION" "$FUNCTION_PIPELINE_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     case "$chosen_action" in
         "$FIX_COMPILER_ACTION")
             select_prompt_target_files || return 0
@@ -1250,6 +1459,7 @@ show_cfd_prompts_menu() {
     local file_path
 
     chosen_action=$(show_prompt_submenu "CFD:" "$FIX_LOGIC_ACTION" "$PROJECT_PIPELINE_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     case "$chosen_action" in
         "$FIX_LOGIC_ACTION")
             select_prompt_target_files || return 0
@@ -1281,6 +1491,7 @@ show_file_operations_menu() {
     local file_path
 
     chosen_action=$(show_prompt_submenu "File Operations:" "$SYNC_ADAPT_ACTION" "$BACKUP_FILE_ACTION" "$RESTORE_FILE_ACTION") || return 0
+    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
     case "$chosen_action" in
         "$SYNC_ADAPT_ACTION")
             local SYNC_FILE_MENU_LIST="$FILE_MENU_LIST" SYNC_SELECTED_FILES="" SYNC_SELECTED_SECTIONS=""
@@ -1348,14 +1559,21 @@ show_main_project_prompts_menu() {
     local file_path
 
     while true; do
+        load_custom_prompts || return 0
+        list_prompt_categories
         chosen_action=$(
-            printf '%s\n' "$AGENTS_PROMPTS_ACTION" "$FILEPATH_PROMPTS_ACTION" "$STATE_PROMPTS_ACTION" "$AGENT_REPORT_PROMPTS_ACTION" "$TASK_PLAN_PROMPTS_ACTION" "$MARKDOWN_PROMPTS_ACTION" "$CPP_PROMPTS_ACTION" "$CFD_PROMPTS_ACTION" "$FILE_OPERATIONS_PROMPTS_ACTION" "$THEORY_GUIDE_PROMPTS_ACTION" |
+            printf '%s\n' "${PROMPT_CATEGORIES[@]}" "Add Prompt" |
                 rofi -dmenu -i -no-custom -p "Prompts:" -matching fuzzy
         ) || return 0
         [[ -n "$chosen_action" ]] || return 0
         PROMPT_CATEGORY="$chosen_action"
         PROMPT_IDENTITY="$chosen_action"
 
+        if [[ "$chosen_action" == "Add Prompt" ]]; then
+            add_custom_prompt
+            [[ "$?" -eq 2 ]] && return 0
+            continue
+        fi
         if [[ "$chosen_action" == "$AGENTS_PROMPTS_ACTION" ]]; then
             show_agents_prompts_menu
             [[ "$?" -eq 2 ]] && return 0
@@ -1416,7 +1634,16 @@ show_main_project_prompts_menu() {
             continue
         fi
 
-        return 0
+        local saved_choice category_found=0 category_entry
+        for category_entry in "${PROMPT_CATEGORIES[@]}"; do
+            [[ "$chosen_action" == "$category_entry" ]] && category_found=1 && break
+        done
+        ((category_found)) || return 0
+        saved_choice=$(show_prompt_submenu "$chosen_action:") || continue
+        if [[ "$saved_choice" == $'\034'* ]]; then
+            run_saved_prompt "${saved_choice#$'\034'}"
+            return 0
+        fi
     done
 }
 

@@ -67,6 +67,8 @@ The initial **Select File or Action** menu keeps **Git Prompts** and **Prompts**
 - **File Operations** contains **Sync**, **Backup File**, and **Restore Files**.
 - **Theory Guide Sections** contains **Create** and **Update**.
 
+The C++ and CFD actions are reusable prompt templates for the selected target project. `dev-toolbox` itself contains no C++20 CFD library, CMake configuration, or C++ source, header, or example tree; select files from a separate project when using those prompts.
+
 Canceling an item submenu or pressing Left returns to **Prompts** without generating a prompt. Selecting an action that needs file paths continues to the appropriate file-selection flow.
 
 After choosing a file-targeted **Prompts** action, use the target-source chooser to add **FILEPATH.md files**, **Theory Guide Sections**, or both when both `Theory_Guide_Sections.md` and `Theory_Guide.md` exist in the selected project's root. Each choice returns to the source chooser; choose **Done** to finish after adding at least one target. File selections can be repeated and are de-duplicated. Section selection includes one or more indexed headings without first selecting a file. The generated prompt lists complete file targets separately from section headings, levels, source files, and anchors; it asks the assistant to locate and inspect the selected ranges in the guide and leave unrelated sections alone. A section range ends before the next heading of the same or higher level. Malformed index entries are reported without changing either Markdown file.

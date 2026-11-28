@@ -24,6 +24,8 @@ Prompt Picker discovers inventories in its launch directory, the active windowâ€
 
 The pickerâ€™s initial menu offers the inventory entries, **Git Prompts**, and **Prompts**. The Prompts menu starts with **AGENTS.md**, **FILEPATH.md**, and **STATE.md** submenus, followed by report and task-plan prompts and grouped Markdown, C++, CFD, file-operation, and theory-guide actions. Canceling a submenu returns to **Prompts** without generating a prompt. File-targeted actions let you select multiple complete files and, when both the guide and its section index are available, theory-guide section ranges. Generated prompts identify the selected files and section ranges; Sync also lists read-only reference entities separately from its edit targets. Before copying or pasting, the **Prompt action** menu lets you generate the prompt or choose **Modify Prompt** to edit it in a large multiline dialog. The modified text is sent as an instruction to replace only the selected prompt template in `prompt_picker.sh` while preserving the other templates and picker behavior.
 
+The C++ and CFD entries are prompt templates for whichever project is selected in the picker. This repository contains the desktop utilities and picker tests; it does not contain the C++20 CFD library, a `CMakeLists.txt`, or C++ `include/`, `src/`, or `examples/` trees.
+
 The desktop flows are designed for Linux with an X11 session. See each utility's README for its required packages, clipboard and paste behavior, and setup details.
 
 ## Setup notes

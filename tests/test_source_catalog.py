@@ -47,8 +47,10 @@ class SourceCatalogTests(unittest.TestCase):
                 '| --- | --- | --- |\n'
                 '| [Alpha](Theory_Guide.md#alpha) | H2 | today |\n', encoding='utf-8')
 
-    def test_missing_manifest_preserves_builtin_source_conditions_and_parsers(self):
+    def test_legacy_theory_source_migrates_with_its_existing_parser_data_model(self):
         self.builtins(theory=True)
+        original_index = (self.root / 'Theory_Guide_Sections.md').read_bytes()
+        original_guide = (self.root / 'Theory_Guide.md').read_bytes()
         catalog = source_catalog.load_source_catalog(self.root)
         self.assertEqual([source.id for source in catalog.sources], [
             source_catalog.BUILTIN_FILEPATH_ID, source_catalog.BUILTIN_THEORY_ID])
@@ -64,12 +66,53 @@ class SourceCatalogTests(unittest.TestCase):
         self.assertEqual(inventory.items[1].prompt_reference,
                          {'kind': 'file', 'path': 'RAW row'})
         theory = catalog.sources[1]
+        self.assertEqual(theory.origin_kind, 'manifest')
+        self.assertEqual(theory.origin_path, 'Theory_Guide_Sections.md')
+        self.assertEqual(theory.parser_type, 'markdown_section_table')
+        self.assertEqual(theory.parser_options, {'contentPath': 'Theory_Guide.md'})
+        self.assertEqual(theory.allowed_roles, ('target', 'reference'))
         self.assertEqual(theory.items[0].prompt_reference, {
             'kind': 'section', 'index_path': 'Theory_Guide_Sections.md',
             'content_path': 'Theory_Guide.md', 'heading': 'Alpha',
             'level': 'H2', 'anchor': 'alpha',
         })
         self.assertEqual(catalog.diagnostics, ())
+        self.assertEqual((self.root / 'Theory_Guide_Sections.md').read_bytes(), original_index)
+        self.assertEqual((self.root / 'Theory_Guide.md').read_bytes(), original_guide)
+        rows = source_catalog.source_management_records(self.root)
+        theory_row = next(row for row in rows if row['id'] == source_catalog.BUILTIN_THEORY_ID)
+        filepath_row = next(row for row in rows if row['id'] == source_catalog.BUILTIN_FILEPATH_ID)
+        self.assertTrue(theory_row['editable'])
+        self.assertEqual(theory_row['kind'], 'manifest')
+        self.assertFalse(filepath_row['editable'])
+
+    def test_legacy_theory_migration_is_one_time_and_does_not_duplicate_on_load(self):
+        self.builtins(theory=True)
+        first = source_catalog.load_source_catalog(self.root)
+        manifest_path = self.root / source_catalog.MANIFEST_NAME
+        first_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        second = source_catalog.load_source_catalog(self.root)
+        second_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        self.assertEqual(len(first_manifest['sources']), 1)
+        self.assertEqual(first_manifest, second_manifest)
+        self.assertEqual([source.id for source in first.sources], [source.id for source in second.sources])
+        self.assertTrue((self.root / source_catalog.THEORY_MIGRATION_MARKER).is_file())
+
+    def test_migration_preserves_existing_manifest_entries(self):
+        self.builtins(theory=True)
+        extra = self.root / 'extra'
+        extra.mkdir()
+        (extra / 'FILEPATH.md').write_text('PY | Extra | extra.py\n', encoding='utf-8')
+        (extra / 'extra.py').write_text('print("extra")\n', encoding='utf-8')
+        existing = manifest_entry('keep-me', 'extra/FILEPATH.md', 'Keep this source')
+        write_manifest(self.root, [existing])
+
+        catalog = source_catalog.load_source_catalog(self.root)
+        self.assertEqual({source.id for source in catalog.sources}, {
+            source_catalog.BUILTIN_FILEPATH_ID, 'keep-me', source_catalog.BUILTIN_THEORY_ID})
+        manifest = json.loads((self.root / source_catalog.MANIFEST_NAME).read_text())
+        self.assertEqual(manifest['sources'][0], existing)
+        self.assertEqual(manifest['sources'][1]['id'], source_catalog.BUILTIN_THEORY_ID)
 
     def test_builtin_theory_source_requires_both_existing_files(self):
         self.builtins()
@@ -78,6 +121,10 @@ class SourceCatalogTests(unittest.TestCase):
             '| [Alpha](Theory_Guide.md#alpha) | H2 |\n', encoding='utf-8')
         catalog = source_catalog.load_source_catalog(self.root)
         self.assertEqual([source.id for source in catalog.sources], [source_catalog.BUILTIN_FILEPATH_ID])
+        self.assertFalse((self.root / source_catalog.THEORY_MIGRATION_MARKER).exists())
+        (self.root / 'Theory_Guide.md').write_text('## Alpha\n', encoding='utf-8')
+        catalog = source_catalog.load_source_catalog(self.root)
+        self.assertIn(source_catalog.BUILTIN_THEORY_ID, {source.id for source in catalog.sources})
 
     def test_filepath_parser_keeps_delimited_rows_raw_fallback_and_existing_skips(self):
         inventory = self.root / 'FILEPATH.md'
@@ -369,6 +416,59 @@ class SourceManagementTests(unittest.TestCase):
         self.assertTrue(custom['editable'])
         with self.assertRaisesRegex(ValueError, 'protected'):
             source_catalog.remove_manifest_source(self.root, source_catalog.BUILTIN_FILEPATH_ID)
+        with self.assertRaisesRegex(ValueError, 'protected'):
+            source_catalog.save_manifest_source(
+                self.root, manifest_entry(source_catalog.BUILTIN_FILEPATH_ID,
+                                          path='FILEPATH.md'),
+                replacing_id=source_catalog.BUILTIN_FILEPATH_ID)
+
+    def test_migrated_source_can_be_edited_renamed_and_have_paths_changed(self):
+        self.builtins(theory=True)
+        migrated = next(source for source in source_catalog.load_source_catalog(self.root).sources
+                        if source.id == source_catalog.BUILTIN_THEORY_ID)
+        edited = {
+            'id': migrated.id,
+            'path': 'index/Sections.md',
+            'displayName': 'User guide map',
+            'parser': {'type': 'markdown_section_table',
+                       'options': {'contentPath': 'content/Guide.md'}},
+            'allowedRoles': ['reference'],
+        }
+        (self.root / 'index').mkdir()
+        (self.root / 'content').mkdir()
+        (self.root / 'index' / 'Sections.md').write_text(
+            '| Section Title | Level |\n| --- | --- |\n'
+            '| [Edited](content/Guide.md#edited) | H2 |\n', encoding='utf-8')
+        (self.root / 'content' / 'Guide.md').write_text('## Edited\n', encoding='utf-8')
+        source_catalog.save_manifest_source(
+            self.root, edited, replacing_id=source_catalog.BUILTIN_THEORY_ID)
+
+        reloaded = source_catalog.load_source_catalog(self.root)
+        source = next(source for source in reloaded.sources
+                      if source.id == source_catalog.BUILTIN_THEORY_ID)
+        self.assertEqual(source.display_label, 'User guide map')
+        self.assertEqual(source.origin_path, 'index/Sections.md')
+        self.assertEqual(source.parser_options, {'contentPath': 'content/Guide.md'})
+        self.assertEqual(source.allowed_roles, ('reference',))
+        self.assertEqual(source.items[0].prompt_reference['content_path'], 'content/Guide.md')
+        manager_row = next(row for row in source_catalog.source_management_records(self.root)
+                           if row['id'] == source_catalog.BUILTIN_THEORY_ID)
+        self.assertTrue(manager_row['editable'])
+
+    def test_migrated_source_removal_is_permanent_across_restart(self):
+        self.builtins(theory=True)
+        source_catalog.load_source_catalog(self.root)
+        source_catalog.remove_manifest_source(self.root, source_catalog.BUILTIN_THEORY_ID)
+        expected_manifest = {'version': 1, 'sources': []}
+        self.assertEqual(json.loads((self.root / source_catalog.MANIFEST_NAME).read_text()),
+                         expected_manifest)
+
+        # A fresh catalog load models closing and reopening the picker.
+        restarted = source_catalog.load_source_catalog(self.root)
+        self.assertEqual([source.id for source in restarted.sources],
+                         [source_catalog.BUILTIN_FILEPATH_ID])
+        self.assertEqual(json.loads((self.root / source_catalog.MANIFEST_NAME).read_text()),
+                         expected_manifest)
 
     def test_manager_marks_sources_without_selectable_rows(self):
         (self.root / 'empty-inventory.md').write_text('# Empty\n---\n', encoding='utf-8')
@@ -393,6 +493,79 @@ class SourceManagementTests(unittest.TestCase):
         no_inventory.mkdir()
         with self.assertRaisesRegex(ValueError, 'FILEPATH.md'):
             source_catalog.save_manifest_source(no_inventory, manifest_entry())
+
+    def test_theory_migration_is_isolated_between_project_roots(self):
+        self.builtins(theory=True)
+        other = Path(self.temp.name) / 'other'
+        other.mkdir()
+        (other / 'FILEPATH.md').write_text('MD | Other | other.md\n', encoding='utf-8')
+        (other / 'Theory_Guide.md').write_text('## Other\n', encoding='utf-8')
+        (other / 'Theory_Guide_Sections.md').write_text(
+            '| Section Title | Level |\n| --- | --- |\n'
+            '| [Other](Theory_Guide.md#other) | H2 |\n', encoding='utf-8')
+        first = source_catalog.load_source_catalog(self.root)
+        second = source_catalog.load_source_catalog(other)
+        self.assertIn(source_catalog.BUILTIN_THEORY_ID, {source.id for source in first.sources})
+        self.assertIn(source_catalog.BUILTIN_THEORY_ID, {source.id for source in second.sources})
+        first_manifest = json.loads((self.root / source_catalog.MANIFEST_NAME).read_text())
+        second_manifest = json.loads((other / source_catalog.MANIFEST_NAME).read_text())
+        self.assertEqual(first_manifest['sources'][0]['path'], 'Theory_Guide_Sections.md')
+        self.assertEqual(second_manifest['sources'][0]['path'], 'Theory_Guide_Sections.md')
+        self.assertTrue((self.root / source_catalog.THEORY_MIGRATION_MARKER).exists())
+        self.assertTrue((other / source_catalog.THEORY_MIGRATION_MARKER).exists())
+
+    def test_existing_equivalent_manifest_source_is_not_duplicated(self):
+        self.builtins(theory=True)
+        existing = manifest_entry(
+            'my-guide-sections', path='Theory_Guide_Sections.md', display='My Guide',
+            parser_type='markdown_section_table',
+            options={'contentPath': 'Theory_Guide.md'}, roles=['target', 'reference'])
+        write_manifest(self.root, [existing])
+        catalog = source_catalog.load_source_catalog(self.root)
+        self.assertEqual([source.id for source in catalog.sources], [
+            source_catalog.BUILTIN_FILEPATH_ID, 'my-guide-sections'])
+        manifest = json.loads((self.root / source_catalog.MANIFEST_NAME).read_text())
+        self.assertEqual(manifest['sources'], [existing])
+        self.assertTrue((self.root / source_catalog.THEORY_MIGRATION_MARKER).is_file())
+
+    def test_existing_section_source_with_different_roles_keeps_legacy_selection_behavior(self):
+        self.builtins(theory=True)
+        existing = manifest_entry(
+            'reference-guide', path='Theory_Guide_Sections.md', display='Reference only',
+            parser_type='markdown_section_table',
+            options={'contentPath': 'Theory_Guide.md'}, roles=['reference'])
+        write_manifest(self.root, [existing])
+
+        catalog = source_catalog.load_source_catalog(self.root)
+        by_id = {source.id: source for source in catalog.sources}
+        self.assertEqual(by_id['reference-guide'].allowed_roles, ('reference',))
+        self.assertEqual(by_id[source_catalog.BUILTIN_THEORY_ID].allowed_roles,
+                         ('target', 'reference'))
+        manifest = json.loads((self.root / source_catalog.MANIFEST_NAME).read_text())
+        self.assertEqual([entry['id'] for entry in manifest['sources']], [
+            'reference-guide', source_catalog.BUILTIN_THEORY_ID])
+
+    def test_malformed_manifest_blocks_migration_without_overwriting(self):
+        self.builtins(theory=True)
+        manifest_path = self.root / source_catalog.MANIFEST_NAME
+        malformed_values = (
+            '{ invalid json',
+            json.dumps({'version': 2, 'sources': []}),
+            json.dumps({'version': 1, 'sources': [{'id': 'incomplete'}]}),
+        )
+        for malformed in malformed_values:
+            with self.subTest(manifest=malformed):
+                manifest_path.write_text(malformed, encoding='utf-8')
+                before = manifest_path.read_bytes()
+                catalog = source_catalog.load_source_catalog(self.root)
+                self.assertEqual(manifest_path.read_bytes(), before)
+                self.assertFalse((self.root / source_catalog.THEORY_MIGRATION_MARKER).exists())
+                self.assertTrue(any('Could not migrate the legacy Theory Guide source' in message
+                                    and source_catalog.MANIFEST_NAME in message
+                                    for message in catalog.diagnostics))
+                with self.assertRaisesRegex(
+                        ValueError, 'Could not migrate the legacy Theory Guide source'):
+                    source_catalog.source_management_records(self.root)
 
     def test_invalid_source_and_content_paths_leave_manifest_unchanged(self):
         self.builtins(theory=True)
@@ -455,6 +628,71 @@ class SourceManagementTests(unittest.TestCase):
 class PickerCatalogIntegrationTests(unittest.TestCase):
     script = Path(__file__).resolve().parents[1] / 'prompt_picker' / 'prompt_picker.sh'
 
+    def test_saved_theory_source_setting_tracks_stable_id_and_has_no_unrelated_fallback(self):
+        shell = self.script.read_text(encoding='utf-8')
+        loader_start = shell.index('catalog_load_items() {')
+        loader_end = shell.index('\npicker_choice_ids_argument() {', loader_start)
+        matcher_start = shell.index('catalog_source_matches_setting() {', loader_end)
+        matcher_end = shell.index('\ncatalog_item_matches_role() {', matcher_start)
+        functions = shell[loader_start:loader_end] + shell[matcher_start:matcher_end]
+        declarations = (
+            'declare -a CATALOG_SOURCE_ORDER=() CATALOG_ITEM_ORDER=()\n'
+            'declare -A CATALOG_SOURCE_ID=() CATALOG_SOURCE_LABEL=() '
+            'CATALOG_SOURCE_LEGACY_THEORY=() CATALOG_ITEM_SOURCE=()\n'
+            'declare -A CATALOG_ITEM_LABEL=() CATALOG_ITEM_ROLES=() CATALOG_ITEM_JSON=()\n')
+
+        with tempfile.TemporaryDirectory(prefix='picker-legacy-source-setting-') as temporary:
+            root = Path(temporary)
+            (root / 'FILEPATH.md').write_text('MD | Main | main.md\n', encoding='utf-8')
+            (root / 'main.md').write_text('# Main\n', encoding='utf-8')
+            (root / 'Theory_Guide.md').write_text('## Alpha\n', encoding='utf-8')
+            (root / 'Theory_Guide_Sections.md').write_text(
+                '| Section Title | Level |\n| --- | --- |\n'
+                '| [Alpha](Theory_Guide.md#alpha) | H2 |\n', encoding='utf-8')
+
+            migrated = source_catalog.load_source_catalog(root)
+            source = next(source for source in migrated.sources
+                          if source.id == source_catalog.BUILTIN_THEORY_ID)
+            self.assertEqual(source.id, 'builtin.theory-guide-sections')
+            entry = json.loads((root / source_catalog.MANIFEST_NAME).read_text())['sources'][0]
+            source_catalog.save_manifest_source(
+                root, dict(entry, displayName='Renamed guide'), replacing_id=source.id)
+
+            (root / 'other_sections.md').write_text(
+                '| Section Title | Level |\n| --- | --- |\n'
+                '| [Other](other_guide.md#other) | H2 |\n', encoding='utf-8')
+            (root / 'other_guide.md').write_text('## Other\n', encoding='utf-8')
+            source_catalog.save_manifest_source(root, manifest_entry(
+                'unrelated-guide', path='other_sections.md', display='Other guide sections',
+                parser_type='markdown_section_table',
+                options={'contentPath': 'other_guide.md'}))
+
+            def matching_rows(catalog_json):
+                runner = declarations + functions + '''
+catalog_load_items || exit 2
+for source_token in "${CATALOG_SOURCE_ORDER[@]}"; do
+    if catalog_source_matches_setting "$source_token" Theory_Guide_Sections.md; then
+        printf '%s|%s\\n' "${CATALOG_SOURCE_ID[$source_token]}" "${CATALOG_SOURCE_LABEL[$source_token]}"
+    fi
+done
+'''
+                environment = os.environ.copy()
+                environment.update(FILE_PATH=str(root / 'FILEPATH.md'),
+                                   SOURCE_CATALOG_JSON=catalog_json)
+                result = subprocess.run(['bash', '-c', runner], cwd=root, env=environment,
+                                        capture_output=True, text=True, timeout=5)
+                if result.returncode:
+                    self.fail(result.stderr)
+                return result.stdout.splitlines()
+
+            current = source_catalog.load_source_catalog(root)
+            self.assertEqual(matching_rows(json.dumps(current.to_dict())),
+                             ['builtin.theory-guide-sections|Renamed guide'])
+
+            source_catalog.remove_manifest_source(root, source.id)
+            after_removal = source_catalog.load_source_catalog(root)
+            self.assertEqual(matching_rows(json.dumps(after_removal.to_dict())), [])
+
     def test_picker_tokens_are_stable_within_root_and_distinct_across_roots(self):
         shell = self.script.read_text(encoding='utf-8')
         start = shell.index('catalog_load_items() {')
@@ -462,7 +700,7 @@ class PickerCatalogIntegrationTests(unittest.TestCase):
         functions = shell[start:end]
         declarations = (
             'declare -a CATALOG_SOURCE_ORDER=() CATALOG_ITEM_ORDER=()\n'
-            'declare -A CATALOG_SOURCE_ID=() CATALOG_SOURCE_LABEL=() CATALOG_ITEM_SOURCE=()\n'
+            'declare -A CATALOG_SOURCE_ID=() CATALOG_SOURCE_LABEL=() CATALOG_SOURCE_LEGACY_THEORY=() CATALOG_ITEM_SOURCE=()\n'
             'declare -A CATALOG_ITEM_LABEL=() CATALOG_ITEM_ROLES=() CATALOG_ITEM_JSON=()\n')
 
         with tempfile.TemporaryDirectory(prefix='picker-root-identity-') as temporary:

@@ -18,7 +18,10 @@ from typing import Any
 
 MANIFEST_NAME = ".prompt_sources.json"
 BUILTIN_FILEPATH_ID = "builtin.filepath"
+# Retained as the stable identity for saved selections and prompts created
+# before the Theory Guide source became project-managed.
 BUILTIN_THEORY_ID = "builtin.theory-guide-sections"
+THEORY_MIGRATION_MARKER = ".prompt_sources.theory-guide-v1-migrated"
 SUPPORTED_ROLES = frozenset(("target", "reference"))
 
 
@@ -100,6 +103,111 @@ def _inside_root(root: Path, relative_path: Any, description: str,
 def _manifest_relative_spelling(value: str) -> str:
     """Normalize a validated manifest path without resolving its symlinks."""
     return posixpath.normpath(PurePosixPath(value).as_posix())
+
+
+def _legacy_theory_entry() -> dict[str, Any]:
+    """Return the original section-index source definition for migration."""
+    return {
+        "id": BUILTIN_THEORY_ID,
+        "path": "Theory_Guide_Sections.md",
+        "displayName": "Theory Guide Sections",
+        "parser": {
+            "type": "markdown_section_table",
+            "options": {"contentPath": "Theory_Guide.md"},
+        },
+        "allowedRoles": ["target", "reference"],
+    }
+
+
+def _write_migration_marker(root: Path) -> None:
+    """Atomically record completion outside the strict v1 manifest schema."""
+    destination = root / THEORY_MIGRATION_MARKER
+    descriptor, temporary = tempfile.mkstemp(prefix=".prompt-sources-migration-", dir=root)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write("theory-guide-sections-v1\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def _migrate_legacy_theory_source(root: Path, diagnostics: list[str]) -> None:
+    """Move the old auto-registered section source into this root's manifest once."""
+    marker = root / THEORY_MIGRATION_MARKER
+    if marker.is_symlink():
+        diagnostics.append(f"Cannot migrate the legacy Theory Guide source: {THEORY_MIGRATION_MARKER} must not be a symbolic link.")
+        return
+    if marker.exists():
+        try:
+            if marker.is_file() and marker.read_text(encoding="utf-8") == "theory-guide-sections-v1\n":
+                return
+        except (OSError, UnicodeError):
+            pass
+        diagnostics.append(f"Cannot migrate the legacy Theory Guide source: {THEORY_MIGRATION_MARKER} is invalid.")
+        return
+
+    # Migration is only for an already-selected project root, and only when
+    # the same two guide files that enabled the old source are present.
+    guide_diagnostics: list[str] = []
+    index_path = _inside_root(root, "Theory_Guide_Sections.md", "Legacy Theory Guide index", guide_diagnostics)
+    content_path = _inside_root(root, "Theory_Guide.md", "Legacy Theory Guide content", guide_diagnostics)
+    if index_path is None or content_path is None:
+        diagnostics.extend(message for message in guide_diagnostics
+                           if "file does not exist" not in message)
+        return
+
+    try:
+        manifest = _read_editable_manifest(root)
+        entries = manifest["sources"]
+        entry_ids: set[str] = set()
+        validated_sources: list[Source] = []
+        for index, entry in enumerate(entries, 1):
+            entry_diagnostics: list[str] = []
+            validated = _validate_manifest_entry(entry, index, root, entry_diagnostics)
+            if validated is None:
+                raise ValueError(
+                    f"{MANIFEST_NAME} source entry {index} is malformed: "
+                    + " ".join(entry_diagnostics))
+            source, parser_diagnostics = validated
+            fatal_diagnostics = [message for message in parser_diagnostics
+                                 if "duplicate file item identities" not in message
+                                 and "duplicate section item identities" not in message]
+            if fatal_diagnostics:
+                raise ValueError(
+                    f"{MANIFEST_NAME} source entry {index} is malformed: "
+                    + " ".join(fatal_diagnostics))
+            if source.id == BUILTIN_FILEPATH_ID:
+                raise ValueError(
+                    f"{MANIFEST_NAME} source entry {index} uses the reserved FILEPATH source ID.")
+            if source.id in entry_ids:
+                raise ValueError(
+                    f"{MANIFEST_NAME} contains duplicate source ID {source.id!r}.")
+            entry_ids.add(source.id)
+            validated_sources.append(source)
+        expected = ("Theory_Guide_Sections.md", "markdown_section_table",
+                    (("contentPath", "Theory_Guide.md"),),
+                    frozenset(("target", "reference")))
+        equivalent = any(
+            (source.origin_path, source.parser_type,
+             tuple(sorted(source.parser_options.items())),
+             frozenset(source.allowed_roles)) == expected
+            for source in validated_sources)
+        if not equivalent:
+            entry = _legacy_theory_entry()
+            manifest["sources"].append(
+                _canonical_manifest_entry(root, entry, entries))
+            _write_editable_manifest(root, manifest)
+        _write_migration_marker(root)
+    except (OSError, ValueError) as error:
+        diagnostics.append(
+            f"Could not migrate the legacy Theory Guide source for this project: {error}."
+        )
 
 
 def _identity_path(path: str) -> str:
@@ -439,7 +547,7 @@ def _load_manifest(root: Path, diagnostics: list[str]) -> list[Source]:
 
 
 def load_source_catalog(selected_root: str | os.PathLike[str]) -> SourceCatalog:
-    """Load built-ins and the optional manifest only from ``selected_root``."""
+    """Load protected FILEPATH and managed sources from ``selected_root``."""
     diagnostics: list[str] = []
     try:
         root = Path(selected_root).resolve(strict=True)
@@ -456,20 +564,10 @@ def load_source_catalog(selected_root: str | os.PathLike[str]) -> SourceCatalog:
             "filepath_inventory", {}, ("target", "reference"), filepath)
         sources.append(source)
         diagnostics.extend(source_diagnostics)
-
-    index_path = _inside_root(root, "Theory_Guide_Sections.md", "Built-in Theory Guide index", [])
-    content_path = _inside_root(root, "Theory_Guide.md", "Built-in Theory Guide content", [])
-    if index_path is not None and content_path is not None:
-        source, source_diagnostics = _make_source(
-            BUILTIN_THEORY_ID, "Theory Guide Sections", "builtin",
-            "Theory_Guide_Sections.md", "markdown_section_table",
-            {"contentPath": "Theory_Guide.md"}, ("target", "reference"),
-            index_path, content_path)
-        sources.append(source)
-        diagnostics.extend(source_diagnostics)
+        _migrate_legacy_theory_source(root, diagnostics)
 
     manifest_sources = _load_manifest(root, diagnostics)
-    builtin_ids = {BUILTIN_FILEPATH_ID, BUILTIN_THEORY_ID}
+    builtin_ids = {BUILTIN_FILEPATH_ID}
     colliding = [source for source in manifest_sources if source.id in builtin_ids]
     for source in colliding:
         diagnostics.append(
@@ -564,7 +662,7 @@ def _canonical_manifest_entry(root: Path, entry: Any,
     if not isinstance(source_id, str) or not source_id.strip():
         raise ValueError("Source ID must be a non-empty string.")
     source_id = source_id.strip()
-    if source_id in (BUILTIN_FILEPATH_ID, BUILTIN_THEORY_ID):
+    if source_id == BUILTIN_FILEPATH_ID:
         raise ValueError("That source ID is reserved for a protected built-in source.")
     for current in existing or []:
         if not isinstance(current, dict):
@@ -604,7 +702,7 @@ def save_manifest_source(selected_root: str | os.PathLike[str], entry: Any,
         if not isinstance(replacing_id, str) or not replacing_id.strip():
             raise ValueError("The source to edit has no stable ID.")
         replacing_id = replacing_id.strip()
-        if replacing_id in (BUILTIN_FILEPATH_ID, BUILTIN_THEORY_ID):
+        if replacing_id == BUILTIN_FILEPATH_ID:
             raise ValueError("Built-in sources are protected and cannot be edited.")
         matches = [index for index, value in enumerate(entries)
                    if isinstance(value, dict) and isinstance(value.get("id"), str)
@@ -633,7 +731,7 @@ def remove_manifest_source(selected_root: str | os.PathLike[str], source_id: str
     if not isinstance(source_id, str) or not source_id.strip():
         raise ValueError("The selected source has no stable ID.")
     source_id = source_id.strip()
-    if source_id in (BUILTIN_FILEPATH_ID, BUILTIN_THEORY_ID):
+    if source_id == BUILTIN_FILEPATH_ID:
         raise ValueError("Built-in sources are protected and cannot be removed.")
     manifest = _read_editable_manifest(root)
     matches = [index for index, entry in enumerate(manifest["sources"])
@@ -646,10 +744,16 @@ def remove_manifest_source(selected_root: str | os.PathLike[str], source_id: str
 
 
 def source_management_records(selected_root: str | os.PathLike[str]) -> list[dict[str, Any]]:
-    """Return stable management rows, with built-ins protected and invalid rows visible."""
+    """Return stable management rows, with FILEPATH protected and invalid rows visible."""
     root = _selected_project_root(selected_root)
-    manifest = _read_editable_manifest(root)
     catalog = load_source_catalog(root)
+    migration_error = next((message for message in catalog.diagnostics
+                            if message.startswith((
+                                "Could not migrate the legacy Theory Guide source",
+                                "Cannot migrate the legacy Theory Guide source"))), None)
+    if migration_error:
+        raise ValueError(migration_error)
+    manifest = _read_editable_manifest(root)
     records: list[dict[str, Any]] = []
 
     for source in catalog.sources:
@@ -687,12 +791,12 @@ def source_management_records(selected_root: str | os.PathLike[str]) -> list[dic
         source_id = source_id.strip() if isinstance(source_id, str) else ""
         diagnostics: list[str] = []
         validated = _validate_manifest_entry(entry, index, root, diagnostics)
-        editable = bool(source_id and counts.get(source_id) == 1 and source_id not in (
-            BUILTIN_FILEPATH_ID, BUILTIN_THEORY_ID))
+        editable = bool(source_id and counts.get(source_id) == 1
+                        and source_id != BUILTIN_FILEPATH_ID)
         if source_id and counts.get(source_id, 0) > 1:
             diagnostics.append(f"Source ID {source_id!r} is duplicated; this row is read-only.")
-        if source_id in (BUILTIN_FILEPATH_ID, BUILTIN_THEORY_ID):
-            diagnostics.append("Built-in source IDs are reserved; this row is read-only.")
+        if source_id == BUILTIN_FILEPATH_ID:
+            diagnostics.append("The FILEPATH built-in ID is reserved; this row is read-only.")
         if validated is not None:
             source, parser_diagnostics = validated
             if not source.items:

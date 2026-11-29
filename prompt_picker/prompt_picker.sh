@@ -153,7 +153,7 @@ SELECTED_SOURCE_FILE_PATHS=""
 SELECTED_TARGET_ITEM_IDS=""
 SELECTED_REFERENCE_ITEM_IDS=""
 declare -a CATALOG_SOURCE_ORDER=() CATALOG_ITEM_ORDER=()
-declare -A CATALOG_SOURCE_ID=() CATALOG_SOURCE_LABEL=() CATALOG_ITEM_SOURCE=()
+declare -A CATALOG_SOURCE_ID=() CATALOG_SOURCE_LABEL=() CATALOG_SOURCE_LEGACY_THEORY=() CATALOG_ITEM_SOURCE=()
 declare -A CATALOG_ITEM_LABEL=() CATALOG_ITEM_ROLES=() CATALOG_ITEM_JSON=()
 declare -A MODIFIED_PROMPTS=()
 
@@ -654,11 +654,12 @@ report_prompt_error() {
 }
 
 catalog_load_items() {
-    local rows row source_token source_label64 item_token item_label64 roles record64
+    local rows row source_token source_label64 item_token item_label64 roles record64 legacy_theory
     CATALOG_SOURCE_ORDER=()
     CATALOG_ITEM_ORDER=()
     CATALOG_SOURCE_ID=()
     CATALOG_SOURCE_LABEL=()
+    CATALOG_SOURCE_LEGACY_THEORY=()
     CATALOG_ITEM_SOURCE=()
     CATALOG_ITEM_LABEL=()
     CATALOG_ITEM_ROLES=()
@@ -685,8 +686,14 @@ for source in catalog.get("sources", []):
     source_label = source.get("display_label", "")
     if source_id == "builtin.filepath":
         source_label = "FILEPATH.md files"
-    elif source_id == "builtin.theory-guide-sections":
-        source_label = "Theory Guide Sections"
+    parser_options = source.get("parser_options", {})
+    legacy_theory = (
+        source_id == "builtin.theory-guide-sections"
+        or (source.get("origin_path") == "Theory_Guide_Sections.md"
+            and source.get("parser_type") == "markdown_section_table"
+            and parser_options.get("contentPath") == "Theory_Guide.md"
+            and set(source.get("allowed_roles", [])) == {"target", "reference"})
+    )
     source_token = token(source_id)
     for item in source.get("items", []):
         item_id = item.get("id", "")
@@ -701,16 +708,18 @@ for source in catalog.get("sources", []):
             encoded(item.get("display_label", "")),
             ",".join(item.get("allowed_roles", [])),
             encoded(json.dumps(record, ensure_ascii=False, separators=(",", ":"))),
+            "1" if legacy_theory else "0",
         )
         print("\t".join(fields))
 ' "$(dirname -- "$FILE_PATH")") || return 1
 
-    while IFS=$'\t' read -r source_token source_id64 source_label64 item_token item_label64 roles record64; do
+    while IFS=$'\t' read -r source_token source_id64 source_label64 item_token item_label64 roles record64 legacy_theory; do
         [[ -n "$item_token" ]] || continue
         if [[ -z "${CATALOG_SOURCE_ID[$source_token]+x}" ]]; then
             CATALOG_SOURCE_ORDER+=("$source_token")
             CATALOG_SOURCE_ID["$source_token"]=$(printf '%s' "$source_id64" | base64 -d 2>/dev/null) || continue
             CATALOG_SOURCE_LABEL["$source_token"]=$(printf '%s' "$source_label64" | base64 -d 2>/dev/null) || continue
+            CATALOG_SOURCE_LEGACY_THEORY["$source_token"]="$legacy_theory"
         fi
         CATALOG_ITEM_ORDER+=("$item_token")
         CATALOG_ITEM_SOURCE["$item_token"]="$source_token"
@@ -736,7 +745,10 @@ catalog_source_matches_setting() {
     case "$configured" in
         Both|Available) return 0 ;;
         FILEPATH.md) [[ "$source_id" == "builtin.filepath" ]] ;;
-        Theory_Guide_Sections.md) [[ "$source_id" == "builtin.theory-guide-sections" ]] ;;
+        Theory_Guide_Sections.md)
+            [[ "$source_id" == "builtin.theory-guide-sections" ||
+               "${CATALOG_SOURCE_LEGACY_THEORY[$source_token]:-0}" == 1 ]]
+            ;;
         *) return 1 ;;
     esac
 }

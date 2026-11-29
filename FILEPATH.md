@@ -23,7 +23,10 @@ SH | Run Translator | translator/run_translator.sh
 
 # Python Script
 PY | Picker Ui | prompt_picker/picker_ui.py
+PY | Source Catalog | prompt_picker/source_catalog.py
+PY | Test Git Remove | tests/test_git_remove.py
 PY | Test Picker Ui | tests/test_picker_ui.py
 PY | Test Picker Gui | tests/test_picker_gui.py
+PY | Test Source Catalog | tests/test_source_catalog.py
 PY | Refine Prompt | prompt_helper/refine_prompt.py
 PY | Translator | translator/translator.py

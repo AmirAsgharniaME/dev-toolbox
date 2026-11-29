@@ -54,6 +54,7 @@ class PickerGuiTests(unittest.TestCase):
         self.log = self.log_path.open('w+')
         env = os.environ.copy()
         env.update(PATH=str(bindir) + ':' + env['PATH'], TEST_PARENT=str(os.getpid()),
+                   PICKER_TEST_MODE='1',
                    PICKER_DEBUG='1', XDG_CONFIG_HOME=str(self.root / 'config'))
         self.app = subprocess.Popen(['bash', str(ROOT / 'prompt_picker/prompt_picker.sh')],
                                     cwd=self.root, env=env, stdout=subprocess.PIPE,

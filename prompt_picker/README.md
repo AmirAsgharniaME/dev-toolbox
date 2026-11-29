@@ -1,6 +1,6 @@
 # Prompt Picker
 
-`prompt_picker.sh` is a Bash utility with a GTK 3 window that builds AI prompts from a project's file list, copies the result to the clipboard, and can paste it into the window that was active when the script started. Its **Prompts** menu contains project-maintenance and Git prompts, along with locally saved custom prompts and per-user overrides for built-in prompts.
+`prompt_picker.sh` is a Bash utility with a GTK 3 window that builds AI prompts from a selected project's registered file and section sources, copies the result to the clipboard, and can paste it into the window that was active when the script started. Its **Prompts** menu contains project-maintenance and Git prompts, along with locally saved custom prompts and per-user overrides for built-in prompts.
 
 ## Requirements
 
@@ -27,9 +27,9 @@ You can also run it with `bash prompt_picker.sh`. A desktop shortcut can launch 
 
 ## Project file list
 
-The picker checks its launch directory, the working directory of the active X11 window's process and every accessible descendant, and the directory containing the script. GNOME Terminal normally uses a shared server, so this can include projects from multiple open terminal sessions. It cannot determine which of those sessions is focused, and sessions outside the active window's process tree may not be discovered. Process working directories must be accessible and contain the inventory directly; parent directories are not searched.
+The picker checks its launch directory, the working directory of the active X11 window's process and every accessible descendant, and the directory containing the script. GNOME Terminal normally uses a shared server, so this can include projects from multiple open terminal sessions. It cannot determine which of those sessions is focused, and sessions outside the active window's process tree may not be discovered. A directory qualifies as a project root only when it contains `FILEPATH.md` directly; parent directories are not searched. Other files, including `.prompt_sources.json` and `Theory_Guide_Sections.md`, never discover or qualify roots.
 
-In each directory, `FILEPATH.md` takes precedence over the legacy names `file_path.md`, `file_path`, and `file_path.txt`. Resolved paths are deduplicated. When multiple inventories are found, the picker shows the parent directory name and full inventory path; select one to use throughout that invocation. One inventory is selected automatically. Canceling the selection exits without generating a prompt. When none is found, the no-file menu offers **Prompts**, which contains the Git and project prompts.
+Resolved `FILEPATH.md` paths are deduplicated. When multiple inventories are found, the picker shows the parent directory name and full inventory path; select one to use throughout that invocation. One inventory is selected automatically. Canceling the selection exits without generating a prompt. When none is found, the no-file menu offers **Prompts**, which contains the Git and project prompts. The optional source manifest is loaded only from the root selected through `FILEPATH.md`.
 
 The file list uses pipe separated records:
 
@@ -48,6 +48,41 @@ Blank lines and lines beginning with `#`, `-`, or `=` are ignored. Entries with 
 
 Choose **Prompts → 3. FILEPATH.md → Create/Update** to copy a prompt for creating or updating the selected project's root `FILEPATH.md` inventory. If no inventory is found, the picker still offers **Prompts**, including this inventory prompt and the Git category.
 
+## Project source catalog
+
+The selected root always provides the built-in `FILEPATH.md` source. The built-in **Theory Guide Sections** source is available only when `Theory_Guide_Sections.md` and `Theory_Guide.md` both exist beside that inventory. To register another inventory or section table, choose **Manage Sources…** in the root **Select File or Action** window. This control appears only after an inventory root is selected. Built-in sources are protected; custom source entries can be added, edited, or removed by their stable ID.
+
+The manager reads and writes `.prompt_sources.json` in the selected root. Its version 1 format has a top-level `sources` array. Each entry has a stable `id`, root-relative `path`, `displayName`, `parser`, and `allowedRoles`. Supported parsers are `filepath_inventory`, which uses the same pipe-separated inventory and raw-row behavior as the built-in source, and `markdown_section_table`, which reads a table with `Section Title` and `Level` columns and requires a root-relative `contentPath`.
+
+For example, a manifest can register another inventory and a section table:
+
+```json
+{
+  "version": 1,
+  "sources": [
+    {
+      "id": "frontend-files",
+      "path": "frontend/FILEPATH.md",
+      "displayName": "Frontend files",
+      "parser": {"type": "filepath_inventory", "options": {}},
+      "allowedRoles": ["target", "reference"]
+    },
+    {
+      "id": "handbook-sections",
+      "path": "docs/Sections.md",
+      "displayName": "Handbook sections",
+      "parser": {
+        "type": "markdown_section_table",
+        "options": {"contentPath": "docs/Handbook.md"}
+      },
+      "allowedRoles": ["reference"]
+    }
+  ]
+}
+```
+
+The section table's linked titles must point to the configured content path and an anchor, such as `[Overview](docs/Handbook.md#overview)`, and its rows must include a heading level from `H1` through `H6`. Every configured path must be a non-empty root-relative path to a file inside the selected root. IDs must be unique and cannot use reserved built-in IDs. Unsupported versions, malformed entries, unsupported parsers, duplicate IDs, and paths outside the root produce diagnostics; invalid sources are not offered for selection, and the manager does not silently replace a malformed manifest. A source is offered only for the roles in its `allowedRoles` list (`target`, `reference`, or both).
+
 ## Using the picker
 
 The picker uses one decorated, movable window. Drag its title bar to move it, minimize it with the title-bar button, and restore it from the Cinnamon panel. Clicking outside leaves it open. Use the visible X, **Cancel**, or Escape to close the workflow without generating a prompt.
@@ -56,7 +91,7 @@ Use Up and Down to change the highlighted item and type to filter. In a multi-fi
 
 The selected-files panel sits beside the file list, updates immediately when a row is toggled, and remains scoped to the current group. Each multi-file stage opens with the file list focused and its first visible row highlighted. Enter toggles only when the file list has focus; Enter in the filter field does nothing to the selection. On the last visible (including filtered) file row, press the keyboard Right Arrow to focus the visible **Done** control, then press Enter to commit; Right on another row does not advance. Left from Done returns to the file list without changing selections. Use Tab or Shift+Tab to reach **Done** as an alternative. Ctrl+Enter also commits when the file list has focus; it does not commit while editing the filter.
 
-After project-root selection, the **Select File or Action** menu offers **Prompts** alongside the root inventory; there is no separate **Git Prompts** entry. Inventory rows use the shared multi-file controls: toggle rows to show checkmarks and update the selected-files panel, then move to the last visible row, press Right to focus **Done**, and press Enter to commit. The **Prompt action** menu then offers the generated description for confirmation and generation. **Prompts** is the single-choice action in the root menu. Each inventory entry includes its label and path; raw entries are included as written. Descriptions are joined by `And`, for example: ``Selected files: Prompt Picker file in the path: `prompt_picker/prompt_picker.sh`.`` Actions inside Prompts generate prompts for selected files. Its built-in categories appear in this order:
+After project-root selection, the **Select File or Action** menu offers **Prompts** alongside the root inventory; there is no separate **Git Prompts** entry. **Manage Sources…** opens the selected root's source manager. Inventory rows use the shared multi-file controls: toggle rows to show checkmarks and update the selected-files panel, then move to the last visible row, press Right to focus **Done**, and press Enter to commit. The **Prompt action** menu then offers the generated description for confirmation and generation. **Prompts** is the single-choice action in the root menu. Each inventory entry includes its label and path; raw entries are included as written. Descriptions are joined by `And`, for example: ``Selected files: Prompt Picker file in the path: `prompt_picker/prompt_picker.sh`.`` Actions inside Prompts generate prompts for selected source items. Its built-in categories appear in this order:
 
 - **1. Git** contains **Commit Changes (CFD)**, **Commit Changes**, **Push Commits**, **Remove**, **Rename**, **Move**, **Create New Branch**, **Switch Branch**, **Delete Current Branch**, and **Delete Branch**.
 - **2. AGENTS.md** opens a submenu with **Update**.
@@ -73,11 +108,11 @@ The C++ and CFD actions are reusable prompt templates for the selected target pr
 
 Canceling an item submenu or pressing Left returns to **Prompts** without generating a prompt. Selecting an action that needs file paths continues to the appropriate file-selection flow.
 
-The **Prompts** menu also includes **Add Prompt**. Choose an existing category or create one, then enter a name and prompt body. A custom prompt can optionally collect editable targets and read-only references from `FILEPATH.md` files, indexed theory-guide sections, or both. Custom prompts are available under their category on later runs.
+The **Prompts** menu also includes **Add Prompt**. Choose an existing category or create one, then enter a name and prompt body. A custom prompt can optionally collect editable targets and read-only references. When a project root is selected, the prompt can use the built-in or registered sources whose items allow each role. `Both` includes all available registered source types; the source chooser presents the eligible sources and their selectable items. Custom prompts are available under their category on later runs.
 
 Each prompt entry has **Edit** and **Delete** row controls. **Edit** opens a dialog for changing its name, category, target and reference settings, and body. Saving a built-in prompt creates a user-local override; **Reset to Default** appears for an overridden built-in and removes that override when saved. **Delete** asks for confirmation using the prompt's current name. Confirming a custom prompt removes only its saved record. Confirming a built-in hides its stable ID from the prompt and category menus while preserving the base definition and any saved override. **Prompts → Restore Hidden Prompts** lists hidden built-ins by their current name and category; restoring one makes its existing override active again. Canceling the confirmation leaves storage unchanged. Custom prompt definitions, built-in overrides, and hidden built-in IDs are stored under `${XDG_CONFIG_HOME:-$HOME/.config}/prompt-picker/` in `custom-prompts.tsv`, `builtin-overrides.tsv`, and `builtin-hidden.txt`. Set `XDG_CONFIG_HOME` to change the configuration location. After a confirmed change, the affected menu refreshes immediately; empty custom categories disappear.
 
-After choosing a file-targeted **Prompts** action, use the target-source chooser to add **FILEPATH.md files**, **Theory Guide Sections**, or both when both `Theory_Guide_Sections.md` and `Theory_Guide.md` exist in the selected project's root. Each choice returns to the source chooser; choose **Done** to finish after adding at least one target. File selections can be repeated and are de-duplicated. Section selection includes one or more indexed headings without first selecting a file. The generated prompt lists complete file targets separately from section headings, levels, source files, and anchors; it asks the assistant to locate and inspect the selected ranges in the guide and leave unrelated sections alone. A section range ends before the next heading of the same or higher level. Malformed index entries are reported without changing either Markdown file.
+After choosing a file-targeted **Prompts** action, use the source chooser to select eligible registered inventories or section tables. The built-in **Theory Guide Sections** source is offered only when both `Theory_Guide_Sections.md` and `Theory_Guide.md` exist beside the selected inventory; custom section-table sources use the index and content paths configured in `.prompt_sources.json`. Each source selection returns to the chooser; choose **Done** to finish after adding at least one target. Repeated item selections are de-duplicated. Section selection includes one or more indexed headings without first selecting a file. Generated prompts identify complete file targets and, for sections, their source, heading, level, content file, index row, and anchor. They direct the assistant to inspect the selected heading range, ending before the next heading of the same or higher level, and to leave unrelated sections alone. Invalid source-table entries are reported and omitted from selectable items.
 
 The **C++** submenu contains **The 3-Stage C++ Performance Pipeline for Class** and **The 3-Stage C++ Performance Pipeline for Function**. The **CFD** submenu contains **ApexFVM: The 5-Stage C++ Performance Pipeline for Project**. Each asks you to select one or more target files, then choose a pipeline stage.
 

@@ -5,7 +5,6 @@
 # Standalone use: chmod +x prompt_picker.sh && ./prompt_picker.sh
 
 TARGET_FILE="FILEPATH.md"
-LEGACY_TARGET_FILES=("file_path.md" "file_path" "file_path.txt")
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # Capture the target window once, before opening the persistent GTK window.
@@ -36,20 +35,17 @@ declare -a INVENTORIES=()
 declare -A SEEN_INVENTORIES=() VISITED_PIDS=()
 
 find_target_in_dir() {
-    local dir="$1" candidate resolved name
+    local dir="$1" candidate resolved
 
     [[ -n "$dir" && -d "$dir" ]] || return 0
-    for name in "$TARGET_FILE" "${LEGACY_TARGET_FILES[@]}"; do
-        candidate="$dir/$name"
-        if [[ -f "$candidate" ]]; then
-            resolved=$(readlink -f -- "$candidate" 2>/dev/null) || return 0
-            if [[ -z "${SEEN_INVENTORIES[$resolved]+x}" ]]; then
-                SEEN_INVENTORIES["$resolved"]=1
-                INVENTORIES+=("$resolved")
-            fi
-            return 0
+    candidate="$dir/$TARGET_FILE"
+    if [[ -f "$candidate" ]]; then
+        resolved=$(readlink -f -- "$candidate" 2>/dev/null) || return 0
+        if [[ -z "${SEEN_INVENTORIES[$resolved]+x}" ]]; then
+            SEEN_INVENTORIES["$resolved"]=1
+            INVENTORIES+=("$resolved")
         fi
-    done
+    fi
 }
 
 search_pid_tree_for_targets() {
@@ -154,6 +150,11 @@ SELECTED_THEORY_SECTIONS_BLOCK=""
 SELECTED_THEORY_SECTION_LINES=""
 SELECTED_TARGET_FILE_PATHS=""
 SELECTED_SOURCE_FILE_PATHS=""
+SELECTED_TARGET_ITEM_IDS=""
+SELECTED_REFERENCE_ITEM_IDS=""
+declare -a CATALOG_SOURCE_ORDER=() CATALOG_ITEM_ORDER=()
+declare -A CATALOG_SOURCE_ID=() CATALOG_SOURCE_LABEL=() CATALOG_ITEM_SOURCE=()
+declare -A CATALOG_ITEM_LABEL=() CATALOG_ITEM_ROLES=() CATALOG_ITEM_JSON=()
 declare -A MODIFIED_PROMPTS=()
 
 make_delete_branch_message() {
@@ -647,9 +648,314 @@ show_git_prompts_menu() {
 report_prompt_error() {
     local message="$1"
     printf 'Prompt Picker error: %s\n' "$message" >&2
-    if command -v notify-send >/dev/null 2>&1; then
-        notify-send "Prompt Picker error" "$message" -i dialog-error 2>/dev/null || true
+    if [[ "${PICKER_TEST_MODE:-0}" != 1 ]] && command -v notify-send >/dev/null 2>&1; then
+        notify-send --wait "Prompt Picker error" "$message" -i dialog-error 2>/dev/null || true
     fi
+}
+
+catalog_load_items() {
+    local rows row source_token source_label64 item_token item_label64 roles record64
+    CATALOG_SOURCE_ORDER=()
+    CATALOG_ITEM_ORDER=()
+    CATALOG_SOURCE_ID=()
+    CATALOG_SOURCE_LABEL=()
+    CATALOG_ITEM_SOURCE=()
+    CATALOG_ITEM_LABEL=()
+    CATALOG_ITEM_ROLES=()
+    CATALOG_ITEM_JSON=()
+    [[ -n "${SOURCE_CATALOG_JSON:-}" ]] || return 0
+
+    rows=$(printf '%s' "$SOURCE_CATALOG_JSON" | python3 -c '
+import base64, json, os, sys
+
+root_namespace = os.path.realpath(sys.argv[1])
+
+def token(value):
+    return base64.urlsafe_b64encode((root_namespace + "\0" + value).encode("utf-8")).decode("ascii").rstrip("=")
+
+def encoded(value):
+    return base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+try:
+    catalog = json.load(sys.stdin)
+except (ValueError, TypeError):
+    raise SystemExit(0)
+for source in catalog.get("sources", []):
+    source_id = source.get("id", "")
+    source_label = source.get("display_label", "")
+    if source_id == "builtin.filepath":
+        source_label = "FILEPATH.md files"
+    elif source_id == "builtin.theory-guide-sections":
+        source_label = "Theory Guide Sections"
+    source_token = token(source_id)
+    for item in source.get("items", []):
+        item_id = item.get("id", "")
+        if not item_id:
+            continue
+        record = {"source_id": source_id, "source_label": source_label, "item": item}
+        fields = (
+            source_token,
+            encoded(source_id),
+            encoded(source_label),
+            token(item_id),
+            encoded(item.get("display_label", "")),
+            ",".join(item.get("allowed_roles", [])),
+            encoded(json.dumps(record, ensure_ascii=False, separators=(",", ":"))),
+        )
+        print("\t".join(fields))
+' "$(dirname -- "$FILE_PATH")") || return 1
+
+    while IFS=$'\t' read -r source_token source_id64 source_label64 item_token item_label64 roles record64; do
+        [[ -n "$item_token" ]] || continue
+        if [[ -z "${CATALOG_SOURCE_ID[$source_token]+x}" ]]; then
+            CATALOG_SOURCE_ORDER+=("$source_token")
+            CATALOG_SOURCE_ID["$source_token"]=$(printf '%s' "$source_id64" | base64 -d 2>/dev/null) || continue
+            CATALOG_SOURCE_LABEL["$source_token"]=$(printf '%s' "$source_label64" | base64 -d 2>/dev/null) || continue
+        fi
+        CATALOG_ITEM_ORDER+=("$item_token")
+        CATALOG_ITEM_SOURCE["$item_token"]="$source_token"
+        CATALOG_ITEM_LABEL["$item_token"]=$(printf '%s' "$item_label64" | base64 -d 2>/dev/null) || continue
+        CATALOG_ITEM_ROLES["$item_token"]="$roles"
+        CATALOG_ITEM_JSON["$item_token"]=$(printf '%s' "$record64" | base64 -d 2>/dev/null) || continue
+    done <<< "$rows"
+}
+
+picker_choice_ids_argument() {
+    local token first=1 json='['
+    for token in "$@"; do
+        ((first)) || json+=','
+        json+='"'"$token"'"'
+        first=0
+    done
+    json+=']'
+    printf '%s' "$json" | base64 -w 0
+}
+
+catalog_source_matches_setting() {
+    local source_token="$1" configured="$2" source_id="${CATALOG_SOURCE_ID[$1]}"
+    case "$configured" in
+        Both|Available) return 0 ;;
+        FILEPATH.md) [[ "$source_id" == "builtin.filepath" ]] ;;
+        Theory_Guide_Sections.md) [[ "$source_id" == "builtin.theory-guide-sections" ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+catalog_item_matches_role() {
+    local item_token="$1" role="$2" exclude_readmes="${3:-0}" source_id path
+    [[ ",${CATALOG_ITEM_ROLES[$item_token]:-}," == *",$role,"* ]] || return 1
+    if ((exclude_readmes)); then
+        source_id="${CATALOG_ITEM_SOURCE[$item_token]}"
+        path=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("item", {}).get("locator", {}).get("path", ""))' \
+            <<< "${CATALOG_ITEM_JSON[$item_token]}")
+        case "${path##*/}" in README|README.md) return 1 ;; esac
+    fi
+    return 0
+}
+
+catalog_source_has_items() {
+    local source_token="$1" role="$2" configured="$3" exclude_readmes="${4:-0}" item_token
+    catalog_source_matches_setting "$source_token" "$configured" || return 1
+    for item_token in "${CATALOG_ITEM_ORDER[@]}"; do
+        [[ "${CATALOG_ITEM_SOURCE[$item_token]}" == "$source_token" ]] || continue
+        catalog_item_matches_role "$item_token" "$role" "$exclude_readmes" && return 0
+    done
+    return 1
+}
+
+catalog_choice_rows() {
+    local role="$1" configured="$2" exclude_readmes="${3:-0}" source_token item_token
+    CATALOG_CHOICE_SOURCE_TOKENS=()
+    CATALOG_CHOICE_SOURCE_LABELS=()
+    for source_token in "${CATALOG_SOURCE_ORDER[@]}"; do
+        if catalog_source_has_items "$source_token" "$role" "$configured" "$exclude_readmes"; then
+            CATALOG_CHOICE_SOURCE_TOKENS+=("$source_token")
+            CATALOG_CHOICE_SOURCE_LABELS+=("${CATALOG_SOURCE_LABEL[$source_token]}")
+        fi
+    done
+}
+
+catalog_item_rows() {
+    local source_token="$1" role="$2" exclude_readmes="${3:-0}" item_token
+    CATALOG_CHOICE_ITEM_TOKENS=()
+    CATALOG_CHOICE_ITEM_LABELS=()
+    for item_token in "${CATALOG_ITEM_ORDER[@]}"; do
+        [[ "${CATALOG_ITEM_SOURCE[$item_token]}" == "$source_token" ]] || continue
+        catalog_item_matches_role "$item_token" "$role" "$exclude_readmes" || continue
+        CATALOG_CHOICE_ITEM_TOKENS+=("$item_token")
+        CATALOG_CHOICE_ITEM_LABELS+=("${CATALOG_ITEM_LABEL[$item_token]}")
+    done
+}
+
+catalog_selection_json() {
+    local ids="$1" token first=1 json='['
+    while IFS= read -r token; do
+        [[ -n "$token" && -n "${CATALOG_ITEM_JSON[$token]+x}" ]] || continue
+        ((first)) || json+=','
+        json+="${CATALOG_ITEM_JSON[$token]%\}}"
+        json+=',"_selection_token":"'"$token"'"}'
+        first=0
+    done <<< "$ids"
+    json+=']'
+    printf '%s' "$json"
+}
+
+catalog_selection_ids_of_kind() {
+    local ids="$1" kind="$2" records_json
+    records_json=$(catalog_selection_json "$ids")
+    printf '%s' "$records_json" | python3 -c '
+import json, sys
+kind = sys.argv[1]
+for record in json.load(sys.stdin):
+    item = record.get("item", {})
+    if item.get("prompt_reference", {}).get("kind") == kind:
+        print(record.get("_selection_token", ""))
+' "$kind"
+}
+
+make_catalog_entity_block() {
+    local heading="$1" role="$2" ids="$3" records_json
+    records_json=$(catalog_selection_json "$ids")
+    printf '%s' "$records_json" | python3 -c '
+import json, sys
+
+def code(value):
+    value = str(value).replace("\\", "\\\\").replace("`", "\\`").replace("\n", "\\n")
+    return "`" + value + "`"
+
+try:
+    records = json.load(sys.stdin)
+except (ValueError, TypeError):
+    records = []
+heading, role = sys.argv[1], sys.argv[2]
+print(heading)
+has_sections = False
+for record in records:
+    source = record.get("source_label", "")
+    item = record.get("item", {})
+    locator = item.get("prompt_reference", {})
+    kind = locator.get("kind")
+    print(f"\n- Source: {code(source)}")
+    if kind == "file":
+        path = locator.get("path", "")
+        print(f"  File: {code(path)}")
+    elif kind == "section":
+        has_sections = True
+        content = locator.get("content_path", "")
+        index = locator.get("index_path", "")
+        anchor = locator.get("anchor", "")
+        section_heading = locator.get("heading", "")
+        level = locator.get("level", "")
+        print(f"  Heading: {code(section_heading)}")
+        print(f"  Level: {code(level)}")
+        print(f"  Content file: {code(content)}")
+        print(f"  Anchor: {code(anchor)}")
+        print(f"  Index file: {code(index)}")
+        line = item.get("line")
+        if line is not None:
+            print(f"  Index row: {code(line)}")
+        print(f"  Index link: {code(content + chr(35) + anchor)}")
+if has_sections and role == "target":
+    print("\nSection instructions:\n- Treat each section index as an index only. Use the exact heading, level, content file, anchor, and index row above to locate the selected range.\n- Inspect only the selected heading and its contents, ending immediately before the next heading of the same or higher level.\n- Apply the selected prompt only within the selected section ranges; do not modify unselected sections or unrelated files.\n- If selected ranges overlap, preserve the explicit selection boundaries and apply any overlapping change only once.")
+elif has_sections and role == "reference":
+    print("\nThese selected section ranges are read-only reference context. Inspect only the identified ranges and do not modify them.")
+' "$heading" "$role"
+}
+
+catalog_selection_file_paths() {
+    local ids="$1" records_json
+    records_json=$(catalog_selection_json "$ids")
+    printf '%s' "$records_json" | python3 -c '
+import json, sys
+for record in json.load(sys.stdin):
+    item = record.get("item", {})
+    if item.get("prompt_reference", {}).get("kind") == "file":
+        print(item["prompt_reference"].get("path", ""))
+'
+}
+
+catalog_selection_has_sections() {
+    local ids="$1" records_json
+    records_json=$(catalog_selection_json "$ids")
+    printf '%s' "$records_json" | python3 -c '
+import json, sys
+raise SystemExit(0 if any(record.get("item", {}).get("prompt_reference", {}).get("kind") == "section"
+                          for record in json.load(sys.stdin)) else 1)
+'
+}
+
+catalog_select_entities() {
+    local role="$1" selection_label="$2" configured="${3:-Both}"
+    local force_chooser="${4:-0}" exclude_readmes="${5:-0}"
+    local chooser_title="${6:-Select $role type:}" choice token source_token selected_ids=""
+    local source_id item_prompt raw_selection choice_ids chooser=0
+    local -a choice_labels=() choice_tokens=() item_tokens=() item_labels=() menu_labels=() menu_ids=()
+
+    CATALOG_SELECTED_ITEMS=""
+    catalog_choice_rows "$role" "$configured" "$exclude_readmes"
+    choice_tokens=("${CATALOG_CHOICE_SOURCE_TOKENS[@]}")
+    choice_labels=("${CATALOG_CHOICE_SOURCE_LABELS[@]}")
+    if ((${#choice_tokens[@]} == 0)); then
+        report_prompt_error "No available source contains selectable $role items in the selected project."
+        return 1
+    fi
+    ((${#choice_tokens[@]} > 1)) && chooser=1
+    ((force_chooser)) && chooser=1
+
+    while true; do
+        if ((chooser)); then
+            menu_labels=("${choice_labels[@]}")
+            menu_ids=("${choice_tokens[@]}")
+            if [[ -n "$selected_ids" ]]; then
+                menu_labels+=(Done)
+                menu_ids+=("!done")
+            fi
+            choice_ids=$(picker_choice_ids_argument "${menu_ids[@]}")
+            choice=$(printf '%s\n' "${menu_labels[@]}" |
+                rofi -dmenu -i -no-custom -choice-ids "$choice_ids" -p "$chooser_title" -matching normal) || return 1
+            [[ "$choice" == "!done" ]] && break
+            [[ -n "$choice" ]] || return 1
+            source_token="$choice"
+        else
+            source_token="${choice_tokens[0]}"
+        fi
+
+        catalog_item_rows "$source_token" "$role" "$exclude_readmes"
+        item_tokens=("${CATALOG_CHOICE_ITEM_TOKENS[@]}")
+        item_labels=("${CATALOG_CHOICE_ITEM_LABELS[@]}")
+        if ((${#item_tokens[@]} == 0)); then
+            report_prompt_error "The selected source has no selectable $role items in the selected project."
+            return 1
+        fi
+        source_id="${CATALOG_SOURCE_ID[$source_token]}"
+        case "$source_id" in
+            builtin.filepath) item_prompt="Select ${selection_label} file or Done:" ;;
+            builtin.theory-guide-sections) item_prompt="Select section(s) or Done:" ;;
+            *)
+                if [[ "${CATALOG_ITEM_JSON[${item_tokens[0]}]}" == *'"kind":"section"'* ]]; then
+                    item_prompt="Select ${selection_label} section(s) or Done:"
+                else
+                    item_prompt="Select ${selection_label} item or Done:"
+                fi
+                ;;
+        esac
+        choice_ids=$(picker_choice_ids_argument "${item_tokens[@]}")
+        raw_selection=$(printf '%s\n' "${item_labels[@]}" |
+            rofi -dmenu -i -no-custom -multi-select -choice-ids "$choice_ids" \
+                -group "$selection_label" -p "$item_prompt" -matching normal) || return 1
+        while IFS= read -r token; do
+            [[ -n "$token" && -n "${CATALOG_ITEM_JSON[$token]+x}" ]] || continue
+            catalog_item_matches_role "$token" "$role" "$exclude_readmes" || continue
+            case $'\n'"$selected_ids"$'\n' in
+                *$'\n'"$token"$'\n'*) ;;
+                *) selected_ids+="${selected_ids:+$'\n'}$token" ;;
+            esac
+        done <<< "$raw_selection"
+        ((chooser)) || break
+    done
+
+    [[ -n "$selected_ids" ]] || return 1
+    CATALOG_SELECTED_ITEMS="$selected_ids"
 }
 
 copy_and_paste_prompt() {
@@ -880,7 +1186,12 @@ make_theory_sections_block() {
 }
 
 make_selected_target_reference_block() {
-    local block="" path target_path source_is_target=0
+    local block="" path target_path source_is_target=0 section_ids=""
+
+    if [[ -n "$SELECTED_TARGET_ITEM_IDS" ]]; then
+        SELECTED_TARGET_FILE_PATHS=$(catalog_selection_file_paths "$SELECTED_TARGET_ITEM_IDS")
+        section_ids=$(catalog_selection_ids_of_kind "$SELECTED_TARGET_ITEM_IDS" section)
+    fi
 
     if [[ -n "$SELECTED_TARGET_FILE_PATHS" ]]; then
         block='Selected target files (complete files):'
@@ -890,12 +1201,14 @@ make_selected_target_reference_block() {
         block+=$'\nInspect each listed file directly and make any requested edits as directed by the selected prompt.'
     fi
 
-    if [[ -n "$SELECTED_THEORY_SECTIONS_BLOCK" ]]; then
+    if [[ -n "$section_ids" ]]; then
         [[ -n "$block" ]] && block+=$'\n\n'
+        SELECTED_THEORY_SECTIONS_BLOCK=$(make_catalog_entity_block \
+            "Selected section targets (ranges in their identified content files):" target "$section_ids")
         block+="$SELECTED_THEORY_SECTIONS_BLOCK"
     fi
 
-    if [[ -n "$SELECTED_TARGET_FILE_PATHS" && -n "$SELECTED_THEORY_SECTIONS_BLOCK" ]]; then
+    if [[ -n "$SELECTED_TARGET_FILE_PATHS" && -n "$section_ids" ]]; then
         block+=$'\n\nBoth groups above are intended task targets. When the task requires them to be considered together, inspect their relevant contents and keep the changes consistent; do not treat either group as context only.'
     fi
 
@@ -921,13 +1234,28 @@ make_selected_target_reference_block() {
 
 make_target_selection_summary() {
     local label="$1" summary=""
+    local section_ids=""
+
+    if [[ -n "$SELECTED_TARGET_ITEM_IDS" ]]; then
+        SELECTED_TARGET_FILE_PATHS=$(catalog_selection_file_paths "$SELECTED_TARGET_ITEM_IDS")
+        section_ids=$(catalog_selection_ids_of_kind "$SELECTED_TARGET_ITEM_IDS" section)
+        SELECTED_TARGET_FILES=$(printf '%s\n' "$SELECTED_TARGET_FILE_PATHS" | awk 'NF { if (out) out = out " And "; out = out $0 } END { print out }')
+        if [[ -n "$section_ids" ]]; then
+            SELECTED_THEORY_SECTIONS_BLOCK=$(make_catalog_entity_block \
+                "Selected section targets (ranges in their identified content files):" target "$section_ids")
+        else
+            SELECTED_THEORY_SECTIONS_BLOCK=""
+        fi
+    else
+        section_ids="$SELECTED_THEORY_SECTIONS_BLOCK"
+    fi
 
     if [[ -n "$SELECTED_TARGET_FILES" ]]; then
         summary="$label files: $SELECTED_TARGET_FILES"
     fi
-    if [[ -n "$SELECTED_THEORY_SECTIONS_BLOCK" ]]; then
+    if [[ -n "$section_ids" ]]; then
         [[ -n "$summary" ]] && summary+='; '
-        summary+="$label Theory Guide sections selected"
+        summary+="$label sections selected"
     fi
 
     printf '%s' "$summary"
@@ -981,10 +1309,33 @@ select_prompt_target_files() {
     SELECTED_TARGET_FILES=""
     if [[ "$selection_role" == "target" ]]; then
         SELECTED_TARGET_FILE_PATHS=""
+        SELECTED_TARGET_ITEM_IDS=""
         SELECTED_THEORY_SECTIONS_BLOCK=""
         SELECTED_THEORY_SECTION_LINES=""
     elif [[ "$selection_role" == "source" ]]; then
         SELECTED_SOURCE_FILE_PATHS=""
+    fi
+
+    if [[ -n "$FILE_PATH" && "$selection_role" == target ]]; then
+        local catalog_chooser=0 section_ids
+        catalog_choice_rows target Both 0
+        ((${#CATALOG_CHOICE_SOURCE_TOKENS[@]} > 1)) && catalog_chooser=1
+        [[ -n "$THEORY_GUIDE_INDEX" ]] && catalog_chooser=1
+        [[ "${SYNC_SELECTION:-0}" == 1 ]] && catalog_chooser=1
+        catalog_select_entities target "$selection_label" Both "$catalog_chooser" \
+            "${SYNC_SELECTION:+1}" "${SYNC_SELECTION_HEADER:-Select target type:}" || return 1
+        SELECTED_TARGET_ITEM_IDS="$CATALOG_SELECTED_ITEMS"
+        SELECTED_TARGET_FILE_PATHS=$(catalog_selection_file_paths "$SELECTED_TARGET_ITEM_IDS")
+        SELECTED_TARGET_FILES=$(printf '%s\n' "$SELECTED_TARGET_FILE_PATHS" |
+            awk 'NF { if (out) out = out " And "; out = out $0 } END { print out }')
+        section_ids=$(catalog_selection_ids_of_kind "$SELECTED_TARGET_ITEM_IDS" section)
+        if [[ -n "$section_ids" ]]; then
+            SELECTED_THEORY_SECTIONS_BLOCK=$(make_catalog_entity_block \
+                "Selected section targets (ranges in their identified content files):" target "$section_ids")
+            SELECTED_THEORY_SECTION_LINES="$section_ids"
+        fi
+        [[ -n "$SELECTED_TARGET_FILES$SELECTED_THEORY_SECTIONS_BLOCK" ]] || return 1
+        return 0
     fi
 
     if [[ "$selection_role" == "target" && ( -n "$THEORY_GUIDE_INDEX" || "${SYNC_SELECTION:-0}" == 1 ) ]]; then
@@ -1073,25 +1424,19 @@ select_prompt_target_files() {
 }
 
 select_sync_entities() {
-    local SYNC_SELECTION=1 SYNC_SELECTION_HEADER="$1" SYNC_ENTITY_LABEL="${2:-target}"
-    local SELECTED_TARGET_FILES="" SELECTED_TARGET_FILE_PATHS=""
-    local SELECTED_THEORY_SECTIONS_BLOCK="" SELECTED_THEORY_SECTION_LINES=""
-    local FILE_MENU_LIST="" menu_line selected_type selected_label selected_path
-
-    while IFS= read -r menu_line; do
-        [[ -n "$menu_line" ]] || continue
-        parse_menu_line "$menu_line" selected_type selected_label selected_path
-        case "${selected_path##*/}" in README|README.md) continue ;; esac
-        FILE_MENU_LIST+="${FILE_MENU_LIST:+$'\n'}$menu_line"
-    done <<< "$SYNC_FILE_MENU_LIST"
-
-    select_prompt_target_files "target" "$SYNC_ENTITY_LABEL" || return 1
-    SYNC_SELECTED_FILES="$SELECTED_TARGET_FILE_PATHS"
-    SYNC_SELECTED_SECTIONS="$SELECTED_THEORY_SECTION_LINES"
+    local chooser_title="$1" selection_label="${2:-target}" role="${3:-target}"
+    catalog_select_entities "$role" "$selection_label" Both 1 1 "$chooser_title" || return 1
+    SYNC_SELECTED_ITEM_IDS="$CATALOG_SELECTED_ITEMS"
+    SYNC_SELECTED_FILES=$(catalog_selection_file_paths "$SYNC_SELECTED_ITEM_IDS")
+    SYNC_SELECTED_SECTIONS=$(catalog_selection_ids_of_kind "$SYNC_SELECTED_ITEM_IDS" section)
 }
 
 make_sync_entities_block() {
-    local heading="$1" files="$2" sections="$3" path selected_line selected_index
+    local heading="$1" files="$2" sections="$3" item_ids="${4:-}" path selected_line selected_index
+    if [[ -n "$item_ids" ]]; then
+        make_catalog_entity_block "$heading" "${5:-target}" "$item_ids"
+        return
+    fi
     local source source_file anchor
     printf '%s\n' "$heading"
     while IFS= read -r path; do
@@ -1747,6 +2092,20 @@ select_custom_entities() {
     local role="$1" configured="$2" options choice raw line type label path status
     local SELECTED_TARGET_FILES="" SELECTED_TARGET_FILE_PATHS="" SELECTED_THEORY_SECTIONS_BLOCK="" SELECTED_THEORY_SECTION_LINES=""
     local files=""
+    if [[ -n "$FILE_PATH" ]]; then
+        local catalog_role
+        case "$role" in
+            targets) catalog_role=target ;;
+            references) catalog_role=reference ;;
+            *) report_prompt_error "Unknown saved-prompt selection role: $role."; return 1 ;;
+        esac
+        catalog_select_entities "$catalog_role" "$role" "$configured" 1 0 \
+            "Select $role type:" || return 1
+        CUSTOM_SELECTED_ITEM_IDS="$CATALOG_SELECTED_ITEMS"
+        CUSTOM_SELECTED_FILES=$(catalog_selection_file_paths "$CUSTOM_SELECTED_ITEM_IDS")
+        CUSTOM_SELECTED_SECTIONS=$(catalog_selection_ids_of_kind "$CUSTOM_SELECTED_ITEM_IDS" section)
+        return 0
+    fi
     while true; do
         options=""
         [[ "$configured" == FILEPATH.md || "$configured" == Both ]] && [[ -n "$FILE_PATH" ]] && options="FILEPATH.md files"
@@ -1785,20 +2144,25 @@ select_custom_entities() {
 run_prompt_with_settings() {
     local category="$1" name="$2" targets="$3" target_source="$4"
     local references="$5" reference_source="$6" body="$7" block=""
-    local target_files="" target_sections="" reference_files="" reference_sections=""
+    local target_files="" target_sections="" target_items=""
+    local reference_files="" reference_sections="" reference_items=""
     if [[ "$targets" == Yes ]]; then
         select_custom_entities targets "$target_source" || return 0
         target_files="$CUSTOM_SELECTED_FILES"; target_sections="$CUSTOM_SELECTED_SECTIONS"
-        block=$(make_sync_entities_block "Editable targets (process according to the prompt body):" "$target_files" "$target_sections")
+        target_items="$CUSTOM_SELECTED_ITEM_IDS"
+        block=$(make_sync_entities_block "Editable targets (process according to the prompt body):" \
+            "$target_files" "$target_sections" "$target_items" target)
     fi
     if [[ "$references" == Yes ]]; then
         select_custom_entities references "$reference_source" || return 0
         reference_files="$CUSTOM_SELECTED_FILES"; reference_sections="$CUSTOM_SELECTED_SECTIONS"
+        reference_items="$CUSTOM_SELECTED_ITEM_IDS"
         [[ -n "$block" ]] && block+=$'\n\n'
-        block+="$(make_sync_entities_block "Read-only references (do not modify):" "$reference_files" "$reference_sections")"
+        block+="$(make_sync_entities_block "Read-only references (do not modify):" \
+            "$reference_files" "$reference_sections" "$reference_items" reference)"
     fi
     if [[ -n "$target_sections$reference_sections" ]]; then
-        block+=$'\n\nTreat `Theory_Guide_Sections.md` as an index only. Locate each selected heading and anchor in `Theory_Guide.md`; restrict inspection or editing to its section range, ending before the next heading of the same or higher level. When parent and nested sections overlap, respect the explicit boundaries and process the overlap only once.'
+        block+=$'\n\nWhen section ranges are selected, treat each section index as an index only. Use the exact heading, level, content file, anchor, and index row in the locator above; inspect or edit only the selected range, ending before the next heading of the same or higher level. When parent and nested sections overlap, respect the explicit boundaries and process the overlap only once.'
     fi
     [[ -n "$block" ]] && body+=$'\n\n'"$block"
     local SELECTION_SUMMARY=""
@@ -2178,17 +2542,22 @@ show_file_operations_menu() {
     case "$chosen_action" in
         "$SYNC_ADAPT_ACTION")
             local SYNC_FILE_MENU_LIST="$FILE_MENU_LIST" SYNC_SELECTED_FILES="" SYNC_SELECTED_SECTIONS=""
-            local target_files target_sections reference_files reference_sections sync_prompt
+            local target_files target_sections target_item_ids
+            local reference_files reference_sections reference_item_ids sync_prompt
             SELECTION_SUMMARY=""; SELECTION_GROUP_COUNT=2; SELECTION_GROUP_INDEX=1
-            select_sync_entities "Select Target Entity/Entities (To Be Updated)" "target" || return 0
+            select_sync_entities "Select Target Entity/Entities (To Be Updated)" "target" target || return 0
             target_files="$SYNC_SELECTED_FILES"; target_sections="$SYNC_SELECTED_SECTIONS"
+            target_item_ids="$SYNC_SELECTED_ITEM_IDS"
             SELECTION_GROUP_INDEX=2
-            select_sync_entities "Select Reference Entity/Entities (Read-Only)" "reference" || return 0
+            select_sync_entities "Select Reference Entity/Entities (Read-Only)" "reference" reference || return 0
             reference_files="$SYNC_SELECTED_FILES"; reference_sections="$SYNC_SELECTED_SECTIONS"
+            reference_item_ids="$SYNC_SELECTED_ITEM_IDS"
             [[ -n "$target_files$target_sections" && -n "$reference_files$reference_sections" ]] || return 0
             SELECTION_SUMMARY="Target entities selected; read-only reference entities selected"
-            sync_prompt=$(make_sync_entities_block 'Target Entities — To Be Updated' "$target_files" "$target_sections")
-            sync_prompt+=$'\n\n'"$(make_sync_entities_block 'Reference Entities — Read-Only' "$reference_files" "$reference_sections")"
+            sync_prompt=$(make_sync_entities_block 'Target Entities — To Be Updated' \
+                "$target_files" "$target_sections" "$target_item_ids" target)
+            sync_prompt+=$'\n\n'"$(make_sync_entities_block 'Reference Entities — Read-Only' \
+                "$reference_files" "$reference_sections" "$reference_item_ids" reference)"
             sync_prompt+=$'\n\n'$(cat <<'PROMPT'
 Synchronization Instructions:
 1. Treat all Reference Entities as read-only and authoritative for this synchronization task.
@@ -2197,8 +2566,8 @@ Synchronization Instructions:
 4. Never edit, rewrite, reformat, or otherwise modify any reference entity.
 5. If a target overlaps any reference entity, do not modify the overlapping reference content; ask for clarification if the requested synchronization requires changing it.
 6. For target files, edit the selected files directly.
-7. For target sections, edit only the selected section ranges in `Theory_Guide.md`; do not modify unrelated sections.
-8. Treat `Theory_Guide_Sections.md` as an index only. Locate each selected section in `Theory_Guide.md` by its exact heading and anchor, and inspect or edit only that heading's range, ending immediately before the next heading of the same or higher level.
+7. For target sections, edit only the selected section ranges in their identified content files; do not modify unrelated sections.
+8. Treat each section index as an index only. Use the exact heading, level, content file, anchor, and index row in each selected locator, and inspect or edit only that heading's range, ending immediately before the next heading of the same or higher level.
 9. If multiple targets or references are selected, preserve their associations and avoid applying unrelated reference information to a target.
 10. Preserve existing project conventions, formatting, and LaTeX notation standards where applicable.
 11. Do not inspect, read, edit, or update any file named README or README.md.
@@ -2531,11 +2900,6 @@ if [[ -z "$FILE_PATH" ]]; then
     [[ "$PIPELINE_SELECTED" -eq 1 ]] || exit 0
 fi
 
-if [[ -n "$FILE_PATH" ]]; then
-    THEORY_GUIDE_INDEX="$(dirname -- "$FILE_PATH")/Theory_Guide_Sections.md"
-    [[ -f "$THEORY_GUIDE_INDEX" && -f "$(dirname -- "$FILE_PATH")/Theory_Guide.md" ]] || THEORY_GUIDE_INDEX=""
-fi
-
 # Normalize the file list once and reuse the same snapshot in every menu.
 # A new invocation reloads the list after project-list updates.
 if [[ -n "$FILE_PATH" ]]; then
@@ -2545,20 +2909,44 @@ else
 fi
 select_root_files() {
     local -a items=()
+    local -a manager_args=()
+    local manager_root64=""
     items+=("$MAIN_PROJECT_PROMPTS_ACTION")
+    if [[ -n "$FILE_PATH" ]]; then
+        manager_root64=$(printf '%s' "$(dirname -- "$FILE_PATH")" | base64 -w 0)
+        manager_args=(-source-management-root "$manager_root64")
+    fi
     while IFS= read -r line; do
         [[ -n "$line" ]] && items+=("$line")
     done <<< "$FILE_MENU_LIST"
 
     printf '%s\n' "${items[@]}" |
         rofi -dmenu -i -no-custom -multi-select -multi-start 1 \
-            -group "root files" -p "Select File or Action:" -matching normal
+            -group "root files" -p "Select File or Action:" -matching normal \
+            "${manager_args[@]}"
 }
 
 # The initial mixed menu uses the shared multi-selection controller for file
 # rows while Prompts remains an ordinary single-choice row.
 SELECTED_LINES=$(select_root_files) || exit 0
 [[ -n "$SELECTED_LINES" ]] || exit 0
+
+# The source manager can update the selected root while the root action menu
+# remains open. Load the catalog only after that menu returns so prompt flows
+# always see the latest manifest.
+if [[ -n "$FILE_PATH" ]]; then
+    if ! SOURCE_CATALOG_JSON=$(python3 "$SCRIPT_DIR/source_catalog.py" --root "$(dirname -- "$FILE_PATH")"); then
+        report_prompt_error "Could not load the source catalog for $(dirname -- "$FILE_PATH")."
+        exit 0
+    fi
+    if ! catalog_load_items; then
+        report_prompt_error "Could not prepare source items for $(dirname -- "$FILE_PATH")."
+        exit 0
+    fi
+    THEORY_GUIDE_INDEX="$(dirname -- "$FILE_PATH")/Theory_Guide_Sections.md"
+    [[ -f "$THEORY_GUIDE_INDEX" && -f "$(dirname -- "$FILE_PATH")/Theory_Guide.md" ]] || THEORY_GUIDE_INDEX=""
+fi
+
 if [[ "$SELECTED_LINES" == "$MAIN_PROJECT_PROMPTS_ACTION" ]]; then
     show_main_project_prompts_menu || exit 1
     [[ "$PIPELINE_SELECTED" -eq 1 ]] || exit 0

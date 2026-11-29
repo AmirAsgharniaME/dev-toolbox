@@ -10,6 +10,8 @@ import tempfile
 import threading
 import unittest
 
+from prompt_picker import source_catalog
+
 path = Path(__file__).resolve().parents[1] / 'prompt_picker' / 'picker_ui.py'
 spec = importlib.util.spec_from_file_location('picker_ui', path)
 picker = importlib.util.module_from_spec(spec)
@@ -18,6 +20,30 @@ spec.loader.exec_module(picker)
 
 def request(*items):
     return {'arguments': ['-dmenu'], 'items': list(items)}
+
+
+def stable_answer(request_data, answer):
+    """Have socket fixtures return the stable identity selected in the GTK row."""
+    identities = picker.choice_ids(request_data)
+    if identities is None or answer is None:
+        return answer
+    selected = str(answer).splitlines()
+    if all(value in identities for value in selected):
+        return answer
+    multi = '-multi-select' in request_data.get('arguments', [])
+    result = []
+    used_rows = set()
+    for value in selected:
+        matches = [index for index, item in enumerate(request_data['items'])
+                   if item == value and index not in used_rows]
+        if not matches:
+            return answer
+        row = matches[0]
+        used_rows.add(row)
+        result.append(identities[row])
+        if not multi:
+            break
+    return '\n'.join(result) if multi else (result[0] if result else answer)
 
 
 class PromptDeletePayloadTests(unittest.TestCase):
@@ -40,9 +66,56 @@ class PromptDeletePayloadTests(unittest.TestCase):
         self.assertEqual(button, 'Hide')
 
 
+class SourceManagementUITests(unittest.TestCase):
+    def test_manager_button_receives_only_the_selected_root(self):
+        root = '/tmp/selected-project'
+        encoded_root = base64.b64encode(root.encode()).decode()
+        self.assertEqual(picker.source_management_root(
+            ['-dmenu', '-source-management-root', encoded_root]), root)
+        self.assertIsNone(picker.source_management_root(['-dmenu']))
+        self.assertIsNone(picker.source_management_root(
+            ['-source-management-root', 'not-base64']))
+
+    def test_source_form_builds_supported_parser_and_separate_roles(self):
+        inventory = picker.source_form_entry(
+            'Extra', 'extra/FILEPATH.md', 'filepath_inventory', '',
+            ['reference', 'target'], source_id='stable-extra')
+        self.assertEqual(inventory, {
+            'id': 'stable-extra', 'path': 'extra/FILEPATH.md',
+            'displayName': 'Extra',
+            'parser': {'type': 'filepath_inventory', 'options': {}},
+            'allowedRoles': ['target', 'reference'],
+        })
+        sections = picker.source_form_entry(
+            'Guide', 'Guide_Sections.md', 'markdown_section_table',
+            'Theory_Guide.md', ['reference'], source_id='stable-guide')
+        self.assertEqual(sections['parser']['options'], {'contentPath': 'Theory_Guide.md'})
+        self.assertEqual(sections['allowedRoles'], ['reference'])
+
+    def test_duplicate_labels_keep_source_identity_and_builtins_are_distinguished(self):
+        first = picker.source_management_row({
+            'identity': 'source:manifest:first', 'displayName': 'Same label',
+            'path': 'one.md', 'parserType': 'filepath_inventory',
+            'allowedRoles': ['target'], 'status': 'Available', 'editable': True})
+        second = picker.source_management_row({
+            'identity': 'source:manifest:second', 'displayName': 'Same label',
+            'path': 'two.md', 'parserType': 'filepath_inventory',
+            'allowedRoles': ['target'], 'status': 'Available', 'editable': True})
+        builtin = picker.source_management_row({
+            'identity': 'source:builtin.filepath', 'displayName': 'FILEPATH.md',
+            'path': 'FILEPATH.md', 'parserType': 'filepath_inventory',
+            'allowedRoles': ['target', 'reference'], 'kind': 'builtin',
+            'status': 'Built-in source (protected)', 'editable': False})
+        self.assertEqual(first[1], second[1])
+        self.assertNotEqual(first[0], second[0])
+        self.assertTrue(builtin[1].startswith('[Built-in]'))
+        self.assertFalse(builtin[-1])
+
+
 class PromptDeleteFlowTests(unittest.TestCase):
     script = Path(__file__).resolve().parents[1] / 'prompt_picker' / 'prompt_picker.sh'
     ui_script = script.with_name('picker_ui.py')
+    catalog_script = script.with_name('source_catalog.py')
 
     @staticmethod
     def menu_title(request):
@@ -73,6 +146,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
             script_copy = tool_dir / 'prompt_picker.sh'
             script_copy.write_text(self.script.read_text())
             (tool_dir / 'picker_ui.py').write_text(self.ui_script.read_text())
+            (tool_dir / 'source_catalog.py').write_text(self.catalog_script.read_text())
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             socket_path = str(root / 'menu.sock')
             server.bind(socket_path)
@@ -108,7 +182,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
             environment = os.environ.copy()
-            environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='',
+            environment.update(PICKER_TEST_MODE='1', PICKER_WORKER='1', PICKER_ACTIVE_WIN='',
                                PICKER_SOCKET=socket_path, PICKER_GENERATION='delete-test',
                                XDG_CONFIG_HOME=str(config_home),
                                PATH=str(bindir) + ':' + environment['PATH'])
@@ -513,7 +587,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
             root = Path(directory)
             (root / 'prompt_picker.sh').write_text(source + '\n' + invocation + '\n')
             environment = os.environ.copy()
-            environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='',
+            environment.update(PICKER_TEST_MODE='1', PICKER_WORKER='1', PICKER_ACTIVE_WIN='',
                                XDG_CONFIG_HOME=str(config_home))
             result = subprocess.run(['bash', str(root / 'prompt_picker.sh')], cwd=root,
                                     env=environment, capture_output=True, text=True,
@@ -716,6 +790,25 @@ class PickerHistoryTests(unittest.TestCase):
                          'Select at least 1 file.')
 
 
+class StableChoiceIdentityTests(unittest.TestCase):
+    def test_identical_labels_keep_distinct_ids_through_filter_and_reply(self):
+        identities = ['root-a:source-a:item-a', 'root-a:source-b:item-a']
+        request_data = {
+            'arguments': ['-dmenu', '-multi-select', '-choice-ids',
+                          base64.b64encode(json.dumps(identities).encode()).decode()],
+            'items': ['Same display label', 'Same display label'],
+        }
+        self.assertEqual(picker.choice_ids(request_data), identities)
+        selection = picker.MultiSelection(request_data['items'], item_ids=identities)
+        selection.toggle_identity(identities[1])
+        self.assertEqual(selection.visible('same display'), [
+            (0, 'Same display label'), (1, 'Same display label')])
+        self.assertEqual(selection.values(), [identities[1]])
+        self.assertEqual(selection.panel_items(), ['Same display label'])
+        self.assertEqual(picker.menu_reply_value(request_data, selection.values()), identities[1])
+        self.assertTrue(picker.multi_right_moves_to_done(identities[1], identities[1]))
+
+
 class TheoryTargetFlowTests(unittest.TestCase):
     def run_flow(self, with_index, target, with_guide=True, action='7. Markdown'):
         script = Path(__file__).resolve().parents[1] / 'prompt_picker' / 'prompt_picker.sh'
@@ -740,6 +833,7 @@ class TheoryTargetFlowTests(unittest.TestCase):
                 (project / 'Theory_Guide.md').write_text('## Transport\n\nSection body.\n\n## Other\n\nUnrelated.\n')
             shutil.copyfile(script, tool / 'prompt_picker.sh')
             shutil.copyfile(script.with_name('picker_ui.py'), tool / 'picker_ui.py')
+            shutil.copyfile(script.with_name('source_catalog.py'), tool / 'source_catalog.py')
             clipboard = bindir / 'xclip'
             clipboard.write_text('#!/bin/sh\ncat >/dev/null\n')
             clipboard.chmod(0o755)
@@ -752,6 +846,7 @@ class TheoryTargetFlowTests(unittest.TestCase):
             requests = []
             errors = []
             selected_sources = []
+            menu_state = {'prompts': 0}
 
             def serve():
                 while not stop.is_set():
@@ -793,7 +888,10 @@ class TheoryTargetFlowTests(unittest.TestCase):
                                       '\n'.join(request['items']) if target == 'theory_then_file' else
                                       request['items'][0])
                         elif title == 'Prompts:':
-                            if 'Compiler' in action:
+                            menu_state['prompts'] += 1
+                            if menu_state['prompts'] > 1:
+                                answer = None
+                            elif 'Compiler' in action:
                                 answer = '8. C++'
                             elif 'AGENTS' in action:
                                 answer = '2. AGENTS.md'
@@ -816,12 +914,14 @@ class TheoryTargetFlowTests(unittest.TestCase):
                         else:
                             errors.append(title)
                             answer = ''
-                        connection.sendall((json.dumps({'value': answer}) + '\n').encode())
+                        answer = stable_answer(request, answer)
+                        response = {'cancel': True} if answer is None else {'value': answer}
+                        connection.sendall((json.dumps(response) + '\n').encode())
 
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
             environment = os.environ.copy()
-            environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=server_path,
+            environment.update(PICKER_TEST_MODE='1', PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=server_path,
                                PICKER_GENERATION='theory-flow', XDG_CONFIG_HOME=str(root / 'config'),
                                PATH=str(bindir) + ':' + environment['PATH'])
             try:
@@ -847,12 +947,20 @@ class TheoryTargetFlowTests(unittest.TestCase):
         source_choice = next(request for request in requests
                              if 'Select target type:' in request['arguments'])
         self.assertEqual(source_choice['items'],
-                         ['FILEPATH.md files', 'Theory Guide Sections', 'Done'])
+                         ['FILEPATH.md files', 'Theory Guide Sections'])
+        returned_choice = [request for request in requests
+                           if 'Select target type:' in request['arguments']][-1]
+        self.assertIn('Done', returned_choice['items'])
         section_request = next(request for request in requests
                                if 'Select section(s) or Done:' in request['arguments'])
         self.assertIn('Transport', section_request['items'][0])
+        self.assertIn('Heading: `Transport`', output)
+        self.assertIn('Level: `H2`', output)
+        self.assertIn('Content file: `Theory_Guide.md`', output)
+        self.assertIn('Anchor: `transport`', output)
+        self.assertIn('Index file: `Theory_Guide_Sections.md`', output)
         self.assertIn('Theory_Guide.md#transport', output)
-        self.assertIn('Section body.', output)
+        self.assertNotIn('Section body.', output)
         self.assertNotIn('Unrelated.', output)
         self.assertNotIn('solver.cpp', output)
 
@@ -874,12 +982,17 @@ class TheoryTargetFlowTests(unittest.TestCase):
     def test_other_file_prompt_offers_sections(self):
         requests, output = self.run_flow(True, 'theory', action='11. Fix Compiler / Syntax Issues')
         self.assertTrue(any('Select target type:' in request['arguments'] for request in requests))
-        self.assertIn('Section body.', output)
+        self.assertIn('Heading: `Transport`', output)
+        self.assertNotIn('Section body.', output)
 
-    def test_multiple_sections_include_both_bodies(self):
+    def test_multiple_sections_include_both_precise_locators_without_bodies(self):
         requests, output = self.run_flow(True, 'multiple')
-        self.assertIn('Section body.', output)
-        self.assertIn('Unrelated.', output)
+        self.assertIn('Heading: `Transport`', output)
+        self.assertIn('Heading: `Other`', output)
+        self.assertIn('Anchor: `transport`', output)
+        self.assertIn('Anchor: `other`', output)
+        self.assertNotIn('Section body.', output)
+        self.assertNotIn('Unrelated.', output)
 
     def test_theory_then_files_returns_to_source_choice_and_keeps_both(self):
         requests, output = self.run_flow(True, 'theory_then_file')
@@ -890,14 +1003,17 @@ class TheoryTargetFlowTests(unittest.TestCase):
                         len(titles) - 2)
         self.assertIn('solver.cpp', output)
         self.assertIn('notes.md', output)
-        self.assertIn('Section body.', output)
-        self.assertIn('Unrelated.', output)
+        self.assertIn('Heading: `Transport`', output)
+        self.assertIn('Heading: `Other`', output)
+        self.assertNotIn('Section body.', output)
+        self.assertNotIn('Unrelated.', output)
 
     def test_files_then_theory_keeps_both(self):
         requests, output = self.run_flow(True, 'file_then_theory')
         self.assertIn('solver.cpp', output)
         self.assertIn('notes.md', output)
-        self.assertIn('Section body.', output)
+        self.assertIn('Heading: `Transport`', output)
+        self.assertNotIn('Section body.', output)
 
     def test_single_source_selection_finishes_only_after_done(self):
         requests, output = self.run_flow(True, 'one_source')
@@ -920,6 +1036,7 @@ class TheoryTargetFlowTests(unittest.TestCase):
 
 class PromptOutputTests(unittest.TestCase):
     script = Path(__file__).resolve().parents[1] / 'prompt_picker' / 'prompt_picker.sh'
+    catalog_script = script.with_name('source_catalog.py')
     inventory = ('MD | Readme | README.md\n'
                  'PY | Picker UI | prompt_picker/picker_ui.py\n'
                  'SH | Picker Script | prompt_picker/prompt_picker.sh\n')
@@ -945,6 +1062,7 @@ class PromptOutputTests(unittest.TestCase):
             script_copy = root / 'prompt_picker.sh'
             shutil.copyfile(self.script, script_copy)
             shutil.copyfile(self.script.with_name('picker_ui.py'), root / 'picker_ui.py')
+            shutil.copyfile(self.catalog_script, root / 'source_catalog.py')
             bindir = root / 'bin'
             bindir.mkdir()
             clipboard = bindir / 'xclip'
@@ -962,6 +1080,7 @@ class PromptOutputTests(unittest.TestCase):
 
             def serve():
                 group_number = 0
+                prompt_selected = False
                 while not stop.is_set():
                     try:
                         connection, _ = server.accept()
@@ -982,7 +1101,9 @@ class PromptOutputTests(unittest.TestCase):
                         elif title == 'Action for target:':
                             answer = action
                         elif title == 'Prompts:':
-                            if action == 'Create':
+                            if prompt_selected:
+                                answer = None
+                            elif action == 'Create':
                                 answer = '4. STATE.md'
                             elif 'Markdown' in action:
                                 answer = '7. Markdown'
@@ -990,6 +1111,7 @@ class PromptOutputTests(unittest.TestCase):
                                 answer = '10. File Operations'
                             else:
                                 answer = action
+                            prompt_selected = True
                         elif title == 'STATE.md:':
                             answer = '0'
                         elif title == 'Markdown:':
@@ -1014,14 +1136,16 @@ class PromptOutputTests(unittest.TestCase):
                         else:
                             server_errors.append(f'Unexpected menu: {title}')
                             answer = ''
-                        connection.sendall((json.dumps({'value': answer}) + '\n').encode())
+                        answer = stable_answer(request, answer)
+                        response = {'cancel': True} if answer is None else {'value': answer}
+                        connection.sendall((json.dumps(response) + '\n').encode())
                         if title in ('Generate prompt:', 'Prompt action:'):
                             return
 
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
             environment = os.environ.copy()
-            environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=server_path,
+            environment.update(PICKER_TEST_MODE='1', PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=server_path,
                                PICKER_GENERATION='output-test', XDG_CONFIG_HOME=str(root / 'config'),
                                PATH=str(bindir) + ':' + environment['PATH'])
             process = None
@@ -1043,6 +1167,9 @@ class PromptOutputTests(unittest.TestCase):
                 self.assertIn('-multi-start', root_request['arguments'])
                 self.assertEqual(root_request['arguments'][
                     root_request['arguments'].index('-multi-start') + 1], '1')
+                self.assertEqual(
+                    picker.source_management_root(root_request['arguments']),
+                    str(root.resolve()))
             self.assertTrue(process.stdout.strip(), 'prompt output must be non-empty')
             if expected_error:
                 self.assertIn(expected_error, process.stderr)
@@ -1112,24 +1239,44 @@ class SyncFlowTests(unittest.TestCase):
         return target_block, reference_block
 
     def run_sync(self, target_choices, reference_choices, target_files=(),
-                 target_sections=(), reference_files=(), reference_sections=()):
+                 target_sections=(), reference_files=(), reference_sections=(),
+                 manifest_entries=(), manifest_files=None, inventory_text=None,
+                 include_theory=True, prepare_sources=None):
         with tempfile.TemporaryDirectory(prefix='picker-sync-test-') as directory:
             root = Path(directory)
             (root / 'FILEPATH.md').write_text(
+                inventory_text if inventory_text is not None else
                 'CPP | First | first.cpp\nCPP | Second | second.cpp\n'
-                'MD | Hidden | nested/README.md\n')
-            (root / 'Theory_Guide_Sections.md').write_text(
-                '| Section Title | Level |\n| --- | --- |\n'
-                '| [Alpha](Theory_Guide.md#alpha) | H2 |\n'
-                '| [Beta](Theory_Guide.md#beta) | H3 |\n')
-            (root / 'Theory_Guide.md').write_text(
-                '## Alpha\nSECRET SECTION BODY\n\n### Beta\nSECRET NESTED BODY\n')
+                'MD | Hidden | nested/README.md\n', encoding='utf-8')
+            if include_theory:
+                (root / 'Theory_Guide_Sections.md').write_text(
+                    '| Section Title | Level |\n| --- | --- |\n'
+                    '| [Alpha](Theory_Guide.md#alpha) | H2 |\n'
+                    '| [Beta](Theory_Guide.md#beta) | H3 |\n')
+                (root / 'Theory_Guide.md').write_text(
+                    '## Alpha\nSECRET SECTION BODY\n\n### Beta\nSECRET NESTED BODY\n')
             (root / 'first.cpp').write_text('SECRET FILE BODY')
             (root / 'second.cpp').write_text('SECOND SECRET BODY')
+            if manifest_files:
+                for relative_path, contents in manifest_files.items():
+                    path = root / relative_path
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(contents, encoding='utf-8')
+            if manifest_entries:
+                (root / '.prompt_sources.json').write_text(
+                    json.dumps({'version': 1, 'sources': manifest_entries}), encoding='utf-8')
+            if prepare_sources:
+                prepare_sources(root)
             shutil.copyfile(self.script, root / 'prompt_picker.sh')
             shutil.copyfile(self.script.with_name('picker_ui.py'), root / 'picker_ui.py')
+            shutil.copyfile(self.script.with_name('source_catalog.py'), root / 'source_catalog.py')
             bindir = root / 'bin'
             bindir.mkdir()
+            notify_log = root / 'notify.log'
+            notifier = bindir / 'notify-send'
+            notifier.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$NOTIFY_LOG"\n',
+                                encoding='utf-8')
+            notifier.chmod(0o755)
             clipboard = bindir / 'xclip'
             clipboard.write_text('#!/bin/sh\ncat >/dev/null\n')
             clipboard.chmod(0o755)
@@ -1168,11 +1315,13 @@ class SyncFlowTests(unittest.TestCase):
                             answer = '0'
                         elif title == 'Select Target Entity/Entities (To Be Updated)':
                             state['stage'] = 'target'
-                            answer = target_choices[state['target_index']]
+                            answer = (target_choices[state['target_index']]
+                                      if state['target_index'] < len(target_choices) else None)
                             state['target_index'] += 1
                         elif title == 'Select Reference Entity/Entities (Read-Only)':
                             state['stage'] = 'reference'
-                            answer = reference_choices[state['reference_index']]
+                            answer = (reference_choices[state['reference_index']]
+                                      if state['reference_index'] < len(reference_choices) else None)
                             state['reference_index'] += 1
                         elif title == 'Select target file or Done:':
                             answer = choose(request['items'], target_files)
@@ -1180,7 +1329,13 @@ class SyncFlowTests(unittest.TestCase):
                             answer = choose(request['items'], target_files)
                         elif title == 'Select reference file or Done:':
                             answer = choose(request['items'], reference_files)
-                        elif title == 'Select section(s) or Done:':
+                        elif title == 'Select target item or Done:':
+                            answer = choose(request['items'], target_files)
+                        elif title == 'Select reference item or Done:':
+                            answer = choose(request['items'], reference_files)
+                        elif (title == 'Select section(s) or Done:' or
+                              title.startswith('Select target section(s) or Done:') or
+                              title.startswith('Select reference section(s) or Done:')):
                             needles = (target_sections if state['stage'] == 'target'
                                        else reference_sections)
                             answer = choose(request['items'], needles)
@@ -1189,15 +1344,18 @@ class SyncFlowTests(unittest.TestCase):
                         else:
                             errors.append(title)
                             answer = ''
-                        connection.sendall((json.dumps({'value': answer}) + '\n').encode())
+                        answer = stable_answer(request, answer)
+                        response = {'cancel': True} if answer is None else {'value': answer}
+                        connection.sendall((json.dumps(response) + '\n').encode())
                         if title == 'Prompt action:':
                             return
 
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
             environment = os.environ.copy()
-            environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=socket_path,
+            environment.update(PICKER_TEST_MODE='1', PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=socket_path,
                                PICKER_GENERATION='sync-test', XDG_CONFIG_HOME=str(root / 'config'),
+                               NOTIFY_LOG=str(notify_log),
                                PATH=str(bindir) + ':' + environment['PATH'])
             try:
                 process = subprocess.run(['bash', str(root / 'prompt_picker.sh')], cwd=root,
@@ -1208,6 +1366,9 @@ class SyncFlowTests(unittest.TestCase):
                 thread.join(timeout=1)
             self.assertFalse(errors)
             self.assertEqual(process.returncode, 0, process.stderr)
+            self.last_sync_stderr = process.stderr
+            self.last_sync_notifications = (notify_log.read_text(encoding='utf-8')
+                                            if notify_log.exists() else '')
             return requests, process.stdout
 
     def test_target_file_then_reference_section(self):
@@ -1221,7 +1382,7 @@ class SyncFlowTests(unittest.TestCase):
         self.assertNotIn('Alpha', target_block)
         self.assertIn('Heading: `Alpha`', reference_block)
         self.assertIn('Level: `H2`', reference_block)
-        self.assertIn('Source file: `Theory_Guide.md`', reference_block)
+        self.assertIn('Content file: `Theory_Guide.md`', reference_block)
         self.assertIn('Anchor: `alpha`', reference_block)
         self.assertNotIn('first.cpp', reference_block)
         self.assertIn('Update the targets based on the references.', output)
@@ -1268,14 +1429,117 @@ class SyncFlowTests(unittest.TestCase):
             requests, 'Select reference file or Done:')[0]
         self.assertFalse(any('README' in item for item in reference_file_request['items']))
 
+    def test_manifest_sources_filter_roles_and_render_section_locators(self):
+        def section_source(source_id, display, role, index_path, content_path, heading, anchor):
+            return {
+                'id': source_id,
+                'path': index_path,
+                'displayName': display,
+                'parser': {'type': 'markdown_section_table',
+                           'options': {'contentPath': content_path}},
+                'allowedRoles': role,
+            }
+
+        files = {}
+        entries = []
+        for source_id, display, role, prefix, heading, anchor, level in (
+                ('target-guide', 'Target Only Guide', ['target'], 'target', 'Target Section', 'target-area', 'H2'),
+                ('reference-guide', 'Reference Only Guide', ['reference'], 'reference', 'Reference Section', 'reference-area', 'H3'),
+                ('dual-guide', 'Dual Guide', ['target', 'reference'], 'dual', 'Dual Section', 'dual-area', 'H2')):
+            index_path = f'guides/{prefix}-sections.md'
+            content_path = f'guides/{prefix}-guide.md'
+            files[index_path] = (
+                '| Section Title | Level | Last Updated |\n'
+                '| --- | --- | --- |\n'
+                f'| [{heading}]({content_path}#{anchor}) | {level} | 2026-11-29 |\n')
+            files[content_path] = f'## {heading}\nSECRET {heading} body\n'
+            entries.append(section_source(source_id, display, role, index_path,
+                                          content_path, heading, anchor))
+
+        requests, output = self.run_sync(
+            ['Target Only Guide', 'FILEPATH.md files', 'Done'],
+            ['Reference Only Guide', 'FILEPATH.md files', 'Done'],
+            target_files=['first.cpp'], target_sections=['Target Section'],
+            reference_files=['second.cpp'], reference_sections=['Reference Section'],
+            manifest_entries=entries, manifest_files=files)
+        target_block, reference_block = self.prompt_blocks(output)
+        target_chooser = self.chooser_requests(
+            requests, 'Select Target Entity/Entities (To Be Updated)')[0]
+        reference_chooser = self.chooser_requests(
+            requests, 'Select Reference Entity/Entities (Read-Only)')[0]
+        self.assertIn('Target Only Guide', target_chooser['items'])
+        self.assertIn('Dual Guide', target_chooser['items'])
+        self.assertNotIn('Reference Only Guide', target_chooser['items'])
+        self.assertIn('Reference Only Guide', reference_chooser['items'])
+        self.assertIn('Dual Guide', reference_chooser['items'])
+        self.assertNotIn('Target Only Guide', reference_chooser['items'])
+        self.assertIn('Heading: `Target Section`', target_block)
+        self.assertIn('Level: `H2`', target_block)
+        self.assertIn('Content file: `guides/target-guide.md`', target_block)
+        self.assertIn('Anchor: `target-area`', target_block)
+        self.assertIn('Index file: `guides/target-sections.md`', target_block)
+        self.assertIn('Heading: `Reference Section`', reference_block)
+        self.assertIn('Level: `H3`', reference_block)
+        self.assertIn('Content file: `guides/reference-guide.md`', reference_block)
+        self.assertIn('Anchor: `reference-area`', reference_block)
+        self.assertNotIn('SECRET', output)
+
+    def test_sources_added_to_selected_root_are_immediately_selectable(self):
+        def add_sources(root):
+            (root / 'added-targets.md').write_text(
+                'CPP | Added target | added.cpp\n', encoding='utf-8')
+            (root / 'added-references.md').write_text(
+                'MD | Added reference | added-reference.md\n', encoding='utf-8')
+            source_catalog.save_manifest_source(root, {
+                'id': 'new-target-source', 'path': 'added-targets.md',
+                'displayName': 'New target source',
+                'parser': {'type': 'filepath_inventory', 'options': {}},
+                'allowedRoles': ['target'],
+            })
+            source_catalog.save_manifest_source(root, {
+                'id': 'new-reference-source', 'path': 'added-references.md',
+                'displayName': 'New reference source',
+                'parser': {'type': 'filepath_inventory', 'options': {}},
+                'allowedRoles': ['reference'],
+            })
+
+        requests, output = self.run_sync(
+            ['New target source', 'Done'], ['New reference source', 'Done'],
+            target_files=['CPP | Added target | added.cpp'],
+            reference_files=['MD | Added reference | added-reference.md'],
+            include_theory=False, prepare_sources=add_sources)
+        target_block, reference_block = self.prompt_blocks(output)
+        self.assertIn('New target source', self.chooser_requests(
+            requests, 'Select Target Entity/Entities (To Be Updated)')[0]['items'])
+        self.assertIn('New reference source', self.chooser_requests(
+            requests, 'Select Reference Entity/Entities (Read-Only)')[0]['items'])
+        self.assertIn('added.cpp', target_block)
+        self.assertNotIn('added-reference.md', target_block)
+        self.assertIn('added-reference.md', reference_block)
+        self.assertNotIn('added.cpp', reference_block)
+
     def test_empty_target_selection_cannot_proceed(self):
         requests, output = self.run_sync([''], ['Theory Guide Sections', 'Done'])
         self.assertEqual(output.strip(), '')
         titles = [self.menu_title(request) for request in requests]
         self.assertNotIn('Prompt action:', titles)
+        self.assertEqual(titles.count('Prompts:'), 2)
         target_choosers = self.chooser_requests(
             requests, 'Select Target Entity/Entities (To Be Updated)')
         self.assertNotIn('Done', target_choosers[0]['items'])
+
+    def test_empty_primary_inventory_reports_once_then_returns_to_parent(self):
+        requests, output = self.run_sync(
+            [], [], inventory_text='# No selectable inventory rows\n---\n',
+            include_theory=False)
+        titles = [self.menu_title(request) for request in requests]
+        message = 'No available source contains selectable target items in the selected project.'
+        self.assertEqual(output, '')
+        self.assertEqual(self.last_sync_stderr.count(message), 1)
+        self.assertEqual(self.last_sync_notifications, '')
+        self.assertEqual(titles.count('Prompts:'), 2)
+        self.assertNotIn('Select Target Entity/Entities (To Be Updated)', titles)
+        self.assertNotIn('Prompt action:', titles)
 
     def test_empty_reference_selection_cannot_proceed(self):
         requests, output = self.run_sync(
@@ -1305,6 +1569,128 @@ class SyncFlowTests(unittest.TestCase):
         self.assertNotIn('first.cpp', second_target)
         self.assertIn('Beta', second_reference)
         self.assertNotIn('Alpha', second_reference)
+
+
+class SavedPromptRootSourceTests(unittest.TestCase):
+    script = Path(__file__).resolve().parents[1] / 'prompt_picker' / 'prompt_picker.sh'
+
+    def run_saved_prompt_in_root(self, root_label):
+        with tempfile.TemporaryDirectory(prefix='picker-saved-root-') as temporary:
+            root = Path(temporary)
+            extra = root / 'extra'
+            extra.mkdir()
+            label = f'{root_label} Additional'
+            path = f'{root_label.lower()}-additional.cpp'
+            (root / 'FILEPATH.md').write_text('CPP | Main | main.cpp\n', encoding='utf-8')
+            (extra / 'FILEPATH.md').write_text(f'CPP | {label} | {path}\n', encoding='utf-8')
+            (root / '.prompt_sources.json').write_text(json.dumps({
+                'version': 1,
+                'sources': [{
+                    'id': 'shared-extra',
+                    'path': 'extra/FILEPATH.md',
+                    'displayName': label,
+                    'parser': {'type': 'filepath_inventory', 'options': {}},
+                    'allowedRoles': ['target', 'reference'],
+                }],
+            }), encoding='utf-8')
+            shutil.copyfile(self.script, root / 'prompt_picker.sh')
+            shutil.copyfile(self.script.with_name('picker_ui.py'), root / 'picker_ui.py')
+            shutil.copyfile(self.script.with_name('source_catalog.py'), root / 'source_catalog.py')
+            prefix = self.script.read_text(encoding='utf-8').split(
+                '\nif [[ -z "$FILE_PATH" ]]; then\n', 1)[0]
+            suffix = (
+                '\nSOURCE_CATALOG_JSON=$(python3 "$SCRIPT_DIR/source_catalog.py" '
+                '--root "$(dirname -- "$FILE_PATH")") || exit 20\n'
+                'catalog_load_items || exit 21\n'
+                'THEORY_GUIDE_INDEX="$(dirname -- "$FILE_PATH")/Theory_Guide_Sections.md"\n'
+                'FILE_MENU_LIST=$(get_file_menu_list)\n'
+                'run_saved_prompt "root-independent-prompt"\n')
+            (root / 'run_saved.sh').write_text(prefix + suffix, encoding='utf-8')
+            config = root / 'config' / 'prompt-picker'
+            config.mkdir(parents=True)
+            encode = lambda value: base64.b64encode(value.encode()).decode()
+            record = '\t'.join((
+                'root-independent-prompt', encode('Shared'), encode('Shared Prompt'),
+                'Yes', 'Both', 'Yes', 'Both', encode('Use selected context.'),
+            ))
+            (config / 'custom-prompts.tsv').write_text(record + '\n', encoding='utf-8')
+            bindir = root / 'bin'
+            bindir.mkdir()
+            clipboard = bindir / 'xclip'
+            clipboard.write_text('#!/bin/sh\ncat >/dev/null\n', encoding='utf-8')
+            clipboard.chmod(0o755)
+            socket_path = str(root / 'menu.sock')
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(socket_path)
+            server.listen(1)
+            server.settimeout(.2)
+            stopped = threading.Event()
+            requests = []
+            errors = []
+            state = {'target': 0, 'reference': 0}
+
+            def serve():
+                while not stopped.is_set():
+                    try:
+                        connection, _ = server.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        return
+                    with connection:
+                        request_data = json.loads(connection.makefile('rb').readline())
+                        requests.append(request_data)
+                        title = request_data['arguments'][request_data['arguments'].index('-p') + 1]
+                        if title == 'Select targets type:':
+                            answer = label if state['target'] == 0 else 'Done'
+                            state['target'] += 1
+                        elif title == 'Select references type:':
+                            answer = label if state['reference'] == 0 else 'Done'
+                            state['reference'] += 1
+                        elif title in ('Select targets item or Done:',
+                                       'Select references item or Done:'):
+                            answer = request_data['items'][0]
+                        elif title == 'Prompt action:':
+                            answer = 'Generate prompt'
+                        else:
+                            errors.append(title)
+                            answer = None
+                        answer = stable_answer(request_data, answer)
+                        response = {'cancel': True} if answer is None else {'value': answer}
+                        connection.sendall((json.dumps(response) + '\n').encode())
+                        if title == 'Prompt action:':
+                            return
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            environment = os.environ.copy()
+            environment.update(PICKER_TEST_MODE='1', PICKER_WORKER='1', PICKER_ACTIVE_WIN='',
+                               PICKER_SOCKET=socket_path, PICKER_GENERATION='saved-root-test',
+                               XDG_CONFIG_HOME=str(root / 'config'),
+                               PATH=str(bindir) + ':' + environment['PATH'])
+            try:
+                process = subprocess.run(['bash', str(root / 'run_saved.sh')], cwd=root,
+                                         env=environment, capture_output=True, text=True, timeout=10)
+            finally:
+                stopped.set()
+                server.close()
+                thread.join(timeout=1)
+            self.assertFalse(errors, errors)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertIn(label, process.stdout)
+            self.assertIn(path, process.stdout)
+            self.assertIn('Editable targets', process.stdout)
+            self.assertIn('Read-only references', process.stdout)
+            self.assertEqual(state, {'target': 2, 'reference': 2})
+            return process.stdout
+
+    def test_saved_both_prompt_uses_each_current_roots_manifest_source(self):
+        first = self.run_saved_prompt_in_root('Alpha')
+        second = self.run_saved_prompt_in_root('Beta')
+        self.assertIn('alpha-additional.cpp', first)
+        self.assertNotIn('beta-additional.cpp', first)
+        self.assertIn('beta-additional.cpp', second)
+        self.assertNotIn('alpha-additional.cpp', second)
 
 
 if __name__ == '__main__':

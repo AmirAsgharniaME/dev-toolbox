@@ -6,7 +6,7 @@ A small collection of Linux desktop helpers for building coding prompts and poli
 
 | Utility | What it does | Start here |
 | --- | --- | --- |
-| **Prompt Picker** | Uses a project's `FILEPATH.md` to build file-specific coding prompts, backup and restore prompts, project maintenance and Git prompts, and prompts targeted at headings indexed in `Theory_Guide_Sections.md`. Its **Prompts** menu groups actions by document, Markdown, C++, CFD, file operations, and theory guide sections. Copies the prompt to the clipboard and can paste it into the previously active window. | [`prompt_picker/README.md`](prompt_picker/README.md) |
+| **Prompt Picker** | Uses a project's `FILEPATH.md` to build file-specific coding prompts, backup and restore prompts, project maintenance and Git prompts, and prompts targeted at headings indexed in `Theory_Guide_Sections.md`. Its **Prompts** menu includes built-in templates and locally saved custom prompts, with per-user overrides for built-in templates. Copies the prompt to the clipboard and can paste it into the previously active window. | [`prompt_picker/README.md`](prompt_picker/README.md) |
 | **Prompt Helper** | Opens an editable dialog, refines the text through the GapGPT API, then copies and pastes the result. | [`prompt_helper/README.md`](prompt_helper/README.md) |
 | **Translator** | Translates Persian or mixed text into polished academic English, or improves English text. The launcher reads clipboard text; the Python script also accepts an argument, piped input, or the X11 primary selection. | [`translator/README.md`](translator/README.md) |
 
@@ -22,7 +22,9 @@ bash translator/run_translator.sh
 
 Prompt Picker discovers inventories in its launch directory, the active window’s accessible process tree, and its script directory. When it finds multiple inventories, choose one in a window that can be minimized and restored; see its guide for controls, discovery limits, and shortcut details.
 
-The picker’s initial menu offers the inventory entries, **Git Prompts**, and **Prompts**. The Prompts menu starts with **AGENTS.md**, **FILEPATH.md**, and **STATE.md** submenus, followed by report and task-plan prompts and grouped Markdown, C++, CFD, file-operation, and theory-guide actions. Canceling a submenu returns to **Prompts** without generating a prompt. File-targeted actions let you select multiple complete files and, when both the guide and its section index are available, theory-guide section ranges. Generated prompts identify the selected files and section ranges; Sync also lists read-only reference entities separately from its edit targets. Before copying or pasting, the **Prompt action** menu lets you generate the prompt or choose **Modify Prompt** to edit it in a large multiline dialog. The modified text is sent as an instruction to replace only the selected prompt template in `prompt_picker.sh` while preserving the other templates and picker behavior.
+The picker’s initial menu offers the inventory entries, **Git Prompts**, and **Prompts**. The Prompts menu contains categories for **AGENTS.md**, **FILEPATH.md**, **STATE.md**, reports and task plans, Markdown, C++, CFD, file operations, and theory-guide actions, plus **Add Prompt**. Canceling a submenu returns to **Prompts** without generating a prompt. File-targeted actions let you select multiple complete files and, when both the guide and its section index are available, theory-guide section ranges. Generated prompts identify the selected files and section ranges; Sync also lists read-only reference entities separately from its edit targets. Before copying or pasting, the **Prompt action** menu lets you generate the prompt or choose **Modify Prompt** to edit it in a large multiline dialog. For built-in prompt templates, the modified text is sent as an instruction to replace the selected template in `prompt_picker.sh` while preserving the other templates and picker behavior. Prompt entries also have an **Edit** control for saving custom prompt changes and per-user built-in overrides.
+
+**Add Prompt** saves a named prompt under an existing or new category. Custom prompts can collect targets and read-only references from project inventory files, indexed theory-guide sections, or both. Saved prompts and built-in overrides live under `${XDG_CONFIG_HOME:-$HOME/.config}/prompt-picker/`.
 
 The C++ and CFD entries are prompt templates for whichever project is selected in the picker. This repository contains the desktop utilities and picker tests; it does not contain the C++20 CFD library, a `CMakeLists.txt`, or C++ `include/`, `src/`, or `examples/` trees.
 
@@ -30,7 +32,7 @@ The desktop flows are designed for Linux with an X11 session. See each utility's
 
 ## Setup notes
 
-- **Prompt Picker** needs Bash 4+, Python 3 with PyGObject and GTK 3, and a clipboard tool (`xclip` or `xsel`). `xdotool` enables active-window detection and automatic paste. `xprop` and `notify-send` are optional.
+- **Prompt Picker** needs Bash 4+, Python 3 with PyGObject and GTK 3, and a clipboard tool (`xclip` or `xsel`). `xdotool` enables active-window detection and automatic paste. `xprop` and `notify-send` are optional. Saved prompt management also uses `base64`, `flock`, `mktemp`, and `mv`.
 - **Prompt Helper** needs Zenity, Python 3 with `requests`, `xclip`, and `xdotool`. Set `GAPGPT_API_KEY` or save the key in `prompt_helper/.gapgpt_key`.
 - **Translator** needs Python 3 with `requests`, `xclip`, and `notify-send` for the launcher flow. Set `GAPGPT_API_KEY` or save the key in `translator/.api_translator`.
 

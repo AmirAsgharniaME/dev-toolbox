@@ -1106,6 +1106,7 @@ make_sync_entities_block() {
 custom_prompt_storage() {
     CUSTOM_PROMPT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/prompt-picker"
     CUSTOM_PROMPT_DB="$CUSTOM_PROMPT_DIR/custom-prompts.tsv"
+    BUILTIN_PROMPT_DB="$CUSTOM_PROMPT_DIR/builtin-overrides.tsv"
     local utility
     for utility in base64 flock mktemp mv; do
         if ! command -v "$utility" >/dev/null 2>&1; then
@@ -1133,10 +1134,270 @@ load_custom_prompts() {
     done < "$CUSTOM_PROMPT_DB"
 }
 
+decode_prompt_body() {
+    [[ "$1" == - ]] && return 0
+    printf '%s' "$1" | base64 -d
+}
+
+builtin_prompt_ids() {
+    printf '%s\n' \
+        agents.update filepath.create_update state.create state.update \
+        agent_report.create task_plan.create task_plan.execute \
+        theory_sections.create theory_sections.update \
+        markdown.fix markdown.scientific_edit \
+        cpp.fix cpp.refactor cpp.rewrite cpp.class_pipeline cpp.function_pipeline \
+        cfd.fix cfd.project_pipeline \
+        file_operations.sync file_operations.backup file_operations.restore
+}
+
+builtin_prompt_definition() {
+    local prompt_id="$1"
+    PROMPT_DEF_ID="$prompt_id"
+    PROMPT_DEF_CATEGORY=""
+    PROMPT_DEF_NAME=""
+    PROMPT_DEF_TARGETS=No PROMPT_DEF_TARGET_SOURCE=-
+    PROMPT_DEF_REFERENCES=No PROMPT_DEF_REFERENCE_SOURCE=-
+    PROMPT_DEF_BODY=""
+
+    case "$prompt_id" in
+        agents.update) PROMPT_DEF_CATEGORY="$AGENTS_PROMPTS_ACTION"; PROMPT_DEF_NAME="$AGENTS_ACTION"; PROMPT_DEF_BODY=$(make_agents_prompt) ;;
+        filepath.create_update) PROMPT_DEF_CATEGORY="$FILEPATH_PROMPTS_ACTION"; PROMPT_DEF_NAME="$LIST_ACTION"; PROMPT_DEF_BODY=$(make_list_prompt) ;;
+        state.create) PROMPT_DEF_CATEGORY="$STATE_PROMPTS_ACTION"; PROMPT_DEF_NAME="$CREATE_STATE_ACTION"; PROMPT_DEF_BODY=$(make_create_state_prompt) ;;
+        state.update) PROMPT_DEF_CATEGORY="$STATE_PROMPTS_ACTION"; PROMPT_DEF_NAME="$STATE_ACTION"; PROMPT_DEF_BODY=$(make_state_update_prompt) ;;
+        agent_report.create) PROMPT_DEF_CATEGORY="$AGENT_REPORT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$CREATE_AGENT_REPORT_ACTION"; PROMPT_DEF_BODY=$(make_agent_report_prompt) ;;
+        task_plan.create) PROMPT_DEF_CATEGORY="$TASK_PLAN_PROMPTS_ACTION"; PROMPT_DEF_NAME="$CREATE_TASK_PLAN_ACTION"; PROMPT_DEF_BODY=$(make_task_plan_prompt) ;;
+        task_plan.execute) PROMPT_DEF_CATEGORY="$TASK_PLAN_PROMPTS_ACTION"; PROMPT_DEF_NAME="$EXEC_TASK_ACTION"; PROMPT_DEF_BODY=$(make_exec_task_prompt) ;;
+        theory_sections.create) PROMPT_DEF_CATEGORY="$THEORY_GUIDE_PROMPTS_ACTION"; PROMPT_DEF_NAME="$CREATE_THEORY_GUIDE_SECTIONS_ACTION"; PROMPT_DEF_BODY=$(make_theory_guide_sections_prompt) ;;
+        theory_sections.update) PROMPT_DEF_CATEGORY="$THEORY_GUIDE_PROMPTS_ACTION"; PROMPT_DEF_NAME="$UPDATE_THEORY_GUIDE_SECTIONS_ACTION"; PROMPT_DEF_BODY=$(make_update_theory_guide_sections_prompt) ;;
+        markdown.fix) PROMPT_DEF_CATEGORY="$MARKDOWN_PROMPTS_ACTION"; PROMPT_DEF_NAME="$FIX_MARKDOWN_ACTION"; PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both; PROMPT_DEF_BODY=$(make_fix_markdown_prompt "") ;;
+        markdown.scientific_edit) PROMPT_DEF_CATEGORY="$MARKDOWN_PROMPTS_ACTION"; PROMPT_DEF_NAME="$SCIENTIFIC_COPY_EDITOR_ACTION"; PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both; PROMPT_DEF_BODY=$(make_scientific_copy_editor_prompt "") ;;
+        cpp.fix) PROMPT_DEF_CATEGORY="$CPP_PROMPTS_ACTION"; PROMPT_DEF_NAME="$FIX_COMPILER_ACTION"; PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both; PROMPT_DEF_BODY=$(make_fix_compiler_prompt "") ;;
+        cpp.refactor) PROMPT_DEF_CATEGORY="$CPP_PROMPTS_ACTION"; PROMPT_DEF_NAME="$REFACTOR_ACTION"; PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both; PROMPT_DEF_BODY=$(make_refactor_prompt "") ;;
+        cpp.rewrite) PROMPT_DEF_CATEGORY="$CPP_PROMPTS_ACTION"; PROMPT_DEF_NAME="$REWRITE_ACTION"; PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both; PROMPT_DEF_BODY=$(make_rewrite_prompt "") ;;
+        cpp.class_pipeline) PROMPT_DEF_CATEGORY="$CPP_PROMPTS_ACTION"; PROMPT_DEF_NAME="$CLASS_PIPELINE_ACTION"; PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both; PROMPT_DEF_BODY='Analyze the selected C++ class through a staged performance and design review. Apply the edited prompt body to the selected targets.' ;;
+        cpp.function_pipeline) PROMPT_DEF_CATEGORY="$CPP_PROMPTS_ACTION"; PROMPT_DEF_NAME="$FUNCTION_PIPELINE_ACTION"; PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both; PROMPT_DEF_BODY='Analyze the selected C++ function through a staged performance and design review. Apply the edited prompt body to the selected targets.' ;;
+        cfd.fix) PROMPT_DEF_CATEGORY="$CFD_PROMPTS_ACTION"; PROMPT_DEF_NAME="$FIX_LOGIC_ACTION"; PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both; PROMPT_DEF_BODY=$(make_fix_logic_prompt "") ;;
+        cfd.project_pipeline) PROMPT_DEF_CATEGORY="$CFD_PROMPTS_ACTION"; PROMPT_DEF_NAME="$PROJECT_PIPELINE_ACTION"; PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both; PROMPT_DEF_BODY='Review the selected CFD project through a staged performance and numerical implementation process. Apply the edited prompt body to the selected targets.' ;;
+        file_operations.sync)
+            PROMPT_DEF_CATEGORY="$FILE_OPERATIONS_PROMPTS_ACTION"; PROMPT_DEF_NAME="$SYNC_ADAPT_ACTION"
+            PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both
+            PROMPT_DEF_REFERENCES=Yes; PROMPT_DEF_REFERENCE_SOURCE=Both
+            PROMPT_DEF_BODY=$(cat <<'PROMPT'
+Synchronization Instructions:
+1. Treat all Reference Entities as read-only and authoritative for this synchronization task.
+2. Compare the relevant information in the references with the selected Target Entities.
+3. Update the targets based on the references. Modify only the selected Target Entities to bring them into alignment with the references.
+4. Never edit, rewrite, reformat, or otherwise modify any reference entity.
+5. If a target overlaps any reference entity, do not modify the overlapping reference content; ask for clarification if the requested synchronization requires changing it.
+6. For target files, edit the selected files directly.
+7. For target sections, edit only the selected section ranges in `Theory_Guide.md`; do not modify unrelated sections.
+8. Treat `Theory_Guide_Sections.md` as an index only. Locate each selected section in `Theory_Guide.md` by its exact heading and anchor, and inspect or edit only that heading's range, ending immediately before the next heading of the same or higher level.
+9. If multiple targets or references are selected, preserve their associations and avoid applying unrelated reference information to a target.
+10. Preserve existing project conventions, formatting, and LaTeX notation standards where applicable.
+11. Do not inspect, read, edit, or update any file named README or README.md.
+12. Do not embed full file contents or section bodies in this prompt.
+PROMPT
+) ;;
+        file_operations.backup)
+            PROMPT_DEF_CATEGORY="$FILE_OPERATIONS_PROMPTS_ACTION"; PROMPT_DEF_NAME="$BACKUP_FILE_ACTION"
+            PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both
+            PROMPT_DEF_BODY='Create a backup of each selected complete file in the same directory, using its original filename with `.bak` appended. Each backup must be an exact, byte-for-byte copy; overwrite an existing backup. Do not edit or otherwise change any target. For selected Theory Guide section ranges, also create one exact backup of the whole source file `Theory_Guide.md` as `Theory_Guide.md.bak`, unless that complete file is already selected and backed up.' ;;
+        file_operations.restore)
+            PROMPT_DEF_CATEGORY="$FILE_OPERATIONS_PROMPTS_ACTION"; PROMPT_DEF_NAME="$RESTORE_FILE_ACTION"
+            PROMPT_DEF_TARGETS=Yes; PROMPT_DEF_TARGET_SOURCE=Both
+            PROMPT_DEF_BODY='Restore each selected complete file from its neighboring `.bak` file as an exact copy, replacing the target and keeping the backup unchanged. For selected Theory Guide section ranges whose source file is not also selected as a complete target, restore only those ranges from `Theory_Guide.md.bak`; preserve every unselected section and do not modify another file. If selected ranges overlap, restore the overlapping content only once.' ;;
+        *) return 1 ;;
+    esac
+    PROMPT_DEF_DEFAULT_CATEGORY="$PROMPT_DEF_CATEGORY"
+    PROMPT_DEF_DEFAULT_NAME="$PROMPT_DEF_NAME"
+    PROMPT_DEF_DEFAULT_TARGETS="$PROMPT_DEF_TARGETS"
+    PROMPT_DEF_DEFAULT_TARGET_SOURCE="$PROMPT_DEF_TARGET_SOURCE"
+    PROMPT_DEF_DEFAULT_REFERENCES="$PROMPT_DEF_REFERENCES"
+    PROMPT_DEF_DEFAULT_REFERENCE_SOURCE="$PROMPT_DEF_REFERENCE_SOURCE"
+    PROMPT_DEF_DEFAULT_BODY="$PROMPT_DEF_BODY"
+}
+
+load_builtin_prompt_overrides() {
+    local id category64 name64 targets target_source references reference_source body64 extra
+    BUILTIN_OVERRIDE_IDS=(); BUILTIN_OVERRIDE_RECORDS=(); BUILTIN_OVERRIDE_CATEGORIES=()
+    custom_prompt_storage || return 1
+    [[ -f "$BUILTIN_PROMPT_DB" ]] || return 0
+    while IFS=$'\t' read -r id category64 name64 targets target_source references reference_source body64 extra; do
+        [[ -n "$id" && -n "$category64" && -n "$name64" && -n "$body64" && -z "$extra" ]] || {
+            report_prompt_error "Invalid built-in prompt override record."
+            return 1
+        }
+        BUILTIN_OVERRIDE_IDS+=("$id")
+        BUILTIN_OVERRIDE_RECORDS+=("$id"$'\t'"$category64"$'\t'"$name64"$'\t'"$targets"$'\t'"$target_source"$'\t'"$references"$'\t'"$reference_source"$'\t'"$body64")
+        BUILTIN_OVERRIDE_CATEGORIES+=("$(printf '%s' "$category64" | base64 -d 2>/dev/null)")
+    done < "$BUILTIN_PROMPT_DB"
+}
+
+apply_builtin_prompt_override() {
+    local prompt_id="$1" index id category64 name64
+    PROMPT_DEF_OVERRIDDEN=No
+    for index in "${!BUILTIN_OVERRIDE_IDS[@]}"; do
+        [[ "${BUILTIN_OVERRIDE_IDS[index]}" == "$prompt_id" ]] || continue
+        IFS=$'\t' read -r id category64 name64 PROMPT_DEF_TARGETS PROMPT_DEF_TARGET_SOURCE \
+            PROMPT_DEF_REFERENCES PROMPT_DEF_REFERENCE_SOURCE PROMPT_DEF_BODY <<< "${BUILTIN_OVERRIDE_RECORDS[index]}"
+        PROMPT_DEF_CATEGORY=$(printf '%s' "$category64" | base64 -d) || return 1
+        PROMPT_DEF_NAME=$(printf '%s' "$name64" | base64 -d) || return 1
+        PROMPT_DEF_BODY=$(decode_prompt_body "$PROMPT_DEF_BODY" && printf '\034') || return 1
+        PROMPT_DEF_BODY="${PROMPT_DEF_BODY%$'\034'}"
+        PROMPT_DEF_OVERRIDDEN=Yes
+        return 0
+    done
+    return 0
+}
+
+builtin_prompt_id_for_action() {
+    local category="$1" name="$2" prompt_id
+    while IFS= read -r prompt_id; do
+        builtin_prompt_definition "$prompt_id" || continue
+        if [[ "$PROMPT_DEF_DEFAULT_CATEGORY" == "$category" && "$PROMPT_DEF_DEFAULT_NAME" == "$name" ]]; then
+            printf '%s' "$prompt_id"
+            return 0
+        fi
+    done < <(builtin_prompt_ids)
+    return 1
+}
+
+encode_prompt_edit_record() {
+    local row="$1" kind="$2" id="$3" category="$4" name="$5" targets="$6" target_source="$7"
+    local references="$8" reference_source="$9" body="${10}" overridden="${11}"
+    local default_category="${12}" default_name="${13}" default_targets="${14}"
+    local default_target_source="${15}" default_references="${16}" default_reference_source="${17}"
+    local default_body="${18}" body64
+    body64=$(printf '%s' "$body" | base64 -w 0)
+    [[ -n "$body64" ]] || body64=-
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+        "$row" "$kind" "$id" \
+        "$(printf '%s' "$category" | base64 -w 0)" "$(printf '%s' "$name" | base64 -w 0)" \
+        "$targets" "$target_source" "$references" "$reference_source" \
+        "$body64" "$overridden" \
+        "$(printf '%s' "$default_category" | base64 -w 0)" "$(printf '%s' "$default_name" | base64 -w 0)" \
+        "$default_targets" "$default_target_source" "$default_references" "$default_reference_source" \
+        "$(printf '%s' "$default_body" | base64 -w 0)"
+}
+
+save_prompt_edit() {
+    local kind="$1" id="$2" category64="$3" name64="$4" targets="$5" target_source="$6"
+    local references="$7" reference_source="$8" body64="$9" disposition="${10}"
+    local category name body record existing_id temporary lock_fd index
+    category=$(printf '%s' "$category64" | base64 -d 2>/dev/null) || { report_prompt_error "Invalid prompt category encoding."; return 1; }
+    name=$(printf '%s' "$name64" | base64 -d 2>/dev/null) || { report_prompt_error "Invalid prompt name encoding."; return 1; }
+    body=$(decode_prompt_body "$body64" 2>/dev/null) || { report_prompt_error "Invalid prompt body encoding."; return 1; }
+    [[ -n "$(trim_input "$category")" && -n "$(trim_input "$name")" && "$category$name" != *[[:cntrl:]]* ]] || {
+        report_prompt_error "Prompt Name and Category must be non-empty single-line values."
+        return 1
+    }
+    case "$targets:$target_source" in Yes:FILEPATH.md|Yes:Theory_Guide_Sections.md|Yes:Both|No:-) ;; *) report_prompt_error "Invalid target settings."; return 1 ;; esac
+    case "$references:$reference_source" in Yes:FILEPATH.md|Yes:Theory_Guide_Sections.md|Yes:Both|No:-) ;; *) report_prompt_error "Invalid reference settings."; return 1 ;; esac
+    [[ "$disposition" == Save || ( "$kind" == builtin && "$disposition" == Reset ) ]] || {
+        report_prompt_error "Invalid prompt edit operation."
+        return 1
+    }
+    custom_prompt_storage || return 1
+    (umask 077; mkdir -p -- "$CUSTOM_PROMPT_DIR") || { report_prompt_error "Could not create prompt configuration directory."; return 1; }
+    exec {lock_fd}>"$CUSTOM_PROMPT_DIR/.lock" || { report_prompt_error "Could not lock prompt storage."; return 1; }
+    flock -x "$lock_fd" || { exec {lock_fd}>&-; report_prompt_error "Could not lock prompt storage."; return 1; }
+    temporary=$(mktemp "$CUSTOM_PROMPT_DIR/.prompt-edit.XXXXXXXXXXXX") || {
+        exec {lock_fd}>&-
+        report_prompt_error "Could not create temporary prompt record."
+        return 1
+    }
+
+    if [[ "$kind" == custom ]]; then
+        load_custom_prompts || { rm -f -- "$temporary"; exec {lock_fd}>&-; return 1; }
+        local found_custom=0
+        for index in "${!CUSTOM_IDS[@]}"; do
+            [[ "${CUSTOM_IDS[index]}" == "$id" ]] && found_custom=1 && break
+        done
+        ((found_custom)) || {
+            rm -f -- "$temporary"; exec {lock_fd}>&-
+            report_prompt_error "The custom prompt no longer exists."
+            return 1
+        }
+        record="$id"$'\t'"$category64"$'\t'"$name64"$'\t'"$targets"$'\t'"$target_source"$'\t'"$references"$'\t'"$reference_source"$'\t'"$body64"
+        for index in "${!CUSTOM_RECORDS[@]}"; do
+            IFS=$'\t' read -r existing_id _ <<< "${CUSTOM_RECORDS[index]}"
+            [[ "$existing_id" == "$id" ]] && continue
+            printf '%s\n' "${CUSTOM_RECORDS[index]}" >> "$temporary" || {
+                rm -f -- "$temporary"; exec {lock_fd}>&-
+                report_prompt_error "Could not preserve existing custom prompts."
+                return 1
+            }
+        done
+        printf '%s\n' "$record" >> "$temporary" || {
+            rm -f -- "$temporary"; exec {lock_fd}>&-; report_prompt_error "Could not write custom prompt."; return 1;
+        }
+        if mv -f -- "$temporary" "$CUSTOM_PROMPT_DB"; then
+            exec {lock_fd}>&-
+            return 0
+        fi
+    elif [[ "$kind" == builtin ]]; then
+        local valid_builtin=0
+        while IFS= read -r existing_id; do
+            [[ "$existing_id" == "$id" ]] && valid_builtin=1 && break
+        done < <(builtin_prompt_ids)
+        ((valid_builtin)) || {
+            rm -f -- "$temporary"; exec {lock_fd}>&-
+            report_prompt_error "Unknown built-in prompt."
+            return 1
+        }
+        load_builtin_prompt_overrides || { rm -f -- "$temporary"; exec {lock_fd}>&-; return 1; }
+        if [[ -f "$BUILTIN_PROMPT_DB" ]]; then
+            local existing_record
+            while IFS= read -r existing_record; do
+                IFS=$'\t' read -r existing_id _ <<< "$existing_record"
+                [[ "$existing_id" == "$id" ]] && continue
+                printf '%s\n' "$existing_record" >> "$temporary" || {
+                    rm -f -- "$temporary"; exec {lock_fd}>&-
+                    report_prompt_error "Could not preserve existing built-in prompt overrides."
+                    return 1
+                }
+            done < "$BUILTIN_PROMPT_DB"
+        fi
+        if [[ "$disposition" == Save ]]; then
+            record="$id"$'\t'"$category64"$'\t'"$name64"$'\t'"$targets"$'\t'"$target_source"$'\t'"$references"$'\t'"$reference_source"$'\t'"$body64"
+            printf '%s\n' "$record" >> "$temporary" || {
+                rm -f -- "$temporary"; exec {lock_fd}>&-; report_prompt_error "Could not write built-in prompt override."; return 1;
+            }
+        fi
+        if [[ -s "$temporary" ]]; then
+            if mv -f -- "$temporary" "$BUILTIN_PROMPT_DB"; then
+                exec {lock_fd}>&-
+                return 0
+            fi
+        else
+            rm -f -- "$BUILTIN_PROMPT_DB" "$temporary"
+            exec {lock_fd}>&-
+            return 0
+        fi
+    else
+        rm -f -- "$temporary"
+        exec {lock_fd}>&-
+        report_prompt_error "Unknown prompt record type."
+        return 1
+    fi
+
+    rm -f -- "$temporary"
+    exec {lock_fd}>&-
+    report_prompt_error "Could not save prompt changes."
+    return 1
+}
+
 list_prompt_categories() {
+    load_builtin_prompt_overrides || return 1
     PROMPT_CATEGORIES=("$AGENTS_PROMPTS_ACTION" "$FILEPATH_PROMPTS_ACTION" "$STATE_PROMPTS_ACTION" "$AGENT_REPORT_PROMPTS_ACTION" "$TASK_PLAN_PROMPTS_ACTION" "$MARKDOWN_PROMPTS_ACTION" "$CPP_PROMPTS_ACTION" "$CFD_PROMPTS_ACTION" "$FILE_OPERATIONS_PROMPTS_ACTION" "$THEORY_GUIDE_PROMPTS_ACTION")
     local category existing found
     for category in "${CUSTOM_CATEGORIES[@]}"; do
+        found=0
+        for existing in "${PROMPT_CATEGORIES[@]}"; do [[ "$category" == "$existing" ]] && found=1 && break; done
+        ((found)) || PROMPT_CATEGORIES+=("$category")
+    done
+    for category in "${BUILTIN_OVERRIDE_CATEGORIES[@]}"; do
+        [[ -n "$category" ]] || continue
         found=0
         for existing in "${PROMPT_CATEGORIES[@]}"; do [[ "$category" == "$existing" ]] && found=1 && break; done
         ((found)) || PROMPT_CATEGORIES+=("$category")
@@ -1257,19 +1518,14 @@ select_custom_entities() {
     CUSTOM_SELECTED_SECTIONS="$SELECTED_THEORY_SECTION_LINES"
 }
 
-run_saved_prompt() {
-    local selected_id="$1" id category64 name64 targets target_source references reference_source body64 body block="" index selected=-1
+run_prompt_with_settings() {
+    local category="$1" name="$2" targets="$3" target_source="$4"
+    local references="$5" reference_source="$6" body="$7" block=""
     local target_files="" target_sections="" reference_files="" reference_sections=""
-    load_custom_prompts || return 0
-    for index in "${!CUSTOM_IDS[@]}"; do [[ "${CUSTOM_IDS[index]}" == "$selected_id" ]] && selected="$index" && break; done
-    ((selected >= 0)) || return 0
-    IFS=$'\t' read -r id category64 name64 targets target_source references reference_source body64 <<< "${CUSTOM_RECORDS[selected]}"
-    body=$(printf '%s' "$body64" | base64 -d && printf '\034') || { report_prompt_error "Invalid custom prompt body."; return 0; }
-    body="${body%$'\034'}"
     if [[ "$targets" == Yes ]]; then
         select_custom_entities targets "$target_source" || return 0
         target_files="$CUSTOM_SELECTED_FILES"; target_sections="$CUSTOM_SELECTED_SECTIONS"
-        block=$(make_sync_entities_block "Editable targets (process according to the saved prompt body):" "$target_files" "$target_sections")
+        block=$(make_sync_entities_block "Editable targets (process according to the prompt body):" "$target_files" "$target_sections")
     fi
     if [[ "$references" == Yes ]]; then
         select_custom_entities references "$reference_source" || return 0
@@ -1281,14 +1537,39 @@ run_saved_prompt() {
         block+=$'\n\nTreat `Theory_Guide_Sections.md` as an index only. Locate each selected heading and anchor in `Theory_Guide.md`; restrict inspection or editing to its section range, ending before the next heading of the same or higher level. When parent and nested sections overlap, respect the explicit boundaries and process the overlap only once.'
     fi
     [[ -n "$block" ]] && body+=$'\n\n'"$block"
-    local SELECTION_SUMMARY="" PROMPT_IDENTITY="${CUSTOM_CATEGORIES[selected]} > ${CUSTOM_NAMES[selected]}"
+    local SELECTION_SUMMARY="" PROMPT_IDENTITY="$category > $name"
     copy_and_paste_prompt "$body" 1 0
 }
 
+run_saved_prompt() {
+    local selected_id="$1" id category64 name64 targets target_source references reference_source body64 body index selected=-1
+    load_custom_prompts || return 0
+    for index in "${!CUSTOM_IDS[@]}"; do [[ "${CUSTOM_IDS[index]}" == "$selected_id" ]] && selected="$index" && break; done
+    ((selected >= 0)) || return 0
+    IFS=$'\t' read -r id category64 name64 targets target_source references reference_source body64 <<< "${CUSTOM_RECORDS[selected]}"
+    body=$(decode_prompt_body "$body64" && printf '\034') || { report_prompt_error "Invalid custom prompt body."; return 0; }
+    body="${body%$'\034'}"
+    run_prompt_with_settings "${CUSTOM_CATEGORIES[selected]}" "${CUSTOM_NAMES[selected]}" \
+        "$targets" "$target_source" "$references" "$reference_source" "$body"
+}
+
+run_builtin_prompt_override() {
+    local selected_id="$1"
+    load_builtin_prompt_overrides || return 0
+    builtin_prompt_definition "$selected_id" || return 0
+    apply_builtin_prompt_override "$selected_id" || return 0
+    [[ "$PROMPT_DEF_OVERRIDDEN" == Yes ]] || return 0
+    run_prompt_with_settings "$PROMPT_DEF_CATEGORY" "$PROMPT_DEF_NAME" \
+        "$PROMPT_DEF_TARGETS" "$PROMPT_DEF_TARGET_SOURCE" \
+        "$PROMPT_DEF_REFERENCES" "$PROMPT_DEF_REFERENCE_SOURCE" "$PROMPT_DEF_BODY"
+}
+
 show_prompt_submenu() {
-    local prompt="$1" selected index
+    local prompt="$1" selected index prompt_id old_category new_category edit_payload
+    local action_rows="" edit_records="" category64 name64 targets target_source references reference_source body64 disposition
     shift
-    local -a entries=("$@") saved_ids=()
+    local -a default_entries=("$@") menu_entries=() menu_kinds=() menu_ids=() menu_actions=() menu_overridden=()
+    local -a selected_builtin_ids=()
 
     if [[ -n "${PROMPT_CATEGORY:-}" ]]; then
         PROMPT_IDENTITY="$PROMPT_CATEGORY > $prompt"
@@ -1296,31 +1577,120 @@ show_prompt_submenu() {
         PROMPT_IDENTITY="$prompt"
     fi
 
-    load_custom_prompts || return 1
-    for index in "${!CUSTOM_IDS[@]}"; do
-        if [[ "${CUSTOM_CATEGORIES[index]}" == "$PROMPT_CATEGORY" ]]; then
-            entries+=("${CUSTOM_NAMES[index]}")
-            saved_ids+=("${CUSTOM_IDS[index]}")
+    while true; do
+        menu_entries=(); menu_kinds=(); menu_ids=(); menu_actions=(); menu_overridden=(); selected_builtin_ids=()
+        action_rows=""; edit_records=""
+        load_custom_prompts || return 1
+        load_builtin_prompt_overrides || return 1
+        list_prompt_categories || return 1
+
+        for prompt_id in "${default_entries[@]}"; do
+            prompt_id=$(builtin_prompt_id_for_action "$PROMPT_CATEGORY" "$prompt_id") || continue
+            builtin_prompt_definition "$prompt_id" || continue
+            apply_builtin_prompt_override "$prompt_id" || continue
+            [[ "$PROMPT_DEF_CATEGORY" == "$PROMPT_CATEGORY" ]] || continue
+            menu_entries+=("$PROMPT_DEF_NAME"); menu_kinds+=(builtin); menu_ids+=("$prompt_id")
+            menu_actions+=("$PROMPT_DEF_DEFAULT_NAME"); menu_overridden+=("$PROMPT_DEF_OVERRIDDEN")
+            selected_builtin_ids+=("$prompt_id")
+        done
+
+        while IFS= read -r prompt_id; do
+            [[ -n "$prompt_id" ]] || continue
+            [[ " ${selected_builtin_ids[*]} " == *" $prompt_id "* ]] && continue
+            builtin_prompt_definition "$prompt_id" || continue
+            apply_builtin_prompt_override "$prompt_id" || continue
+            [[ "$PROMPT_DEF_OVERRIDDEN" == Yes && "$PROMPT_DEF_CATEGORY" == "$PROMPT_CATEGORY" ]] || continue
+            menu_entries+=("$PROMPT_DEF_NAME"); menu_kinds+=(builtin); menu_ids+=("$prompt_id")
+            menu_actions+=("$PROMPT_DEF_DEFAULT_NAME"); menu_overridden+=(Yes)
+            selected_builtin_ids+=("$prompt_id")
+        done < <(builtin_prompt_ids)
+
+        for index in "${!CUSTOM_IDS[@]}"; do
+            [[ "${CUSTOM_CATEGORIES[index]}" == "$PROMPT_CATEGORY" ]] || continue
+            menu_entries+=("${CUSTOM_NAMES[index]}"); menu_kinds+=(custom); menu_ids+=("${CUSTOM_IDS[index]}")
+            menu_actions+=(""); menu_overridden+=(No)
+        done
+
+        for ((index = 0; index < ${#menu_entries[@]}; index++)); do
+            action_rows+="${action_rows:+,}$index"
+            if [[ "${menu_kinds[index]}" == builtin ]]; then
+                builtin_prompt_definition "${menu_ids[index]}" || return 1
+                apply_builtin_prompt_override "${menu_ids[index]}" || return 1
+                edit_records+="${edit_records:+$'\n'}$(encode_prompt_edit_record "$index" builtin "${menu_ids[index]}" \
+                    "$PROMPT_DEF_CATEGORY" "$PROMPT_DEF_NAME" "$PROMPT_DEF_TARGETS" "$PROMPT_DEF_TARGET_SOURCE" \
+                    "$PROMPT_DEF_REFERENCES" "$PROMPT_DEF_REFERENCE_SOURCE" "$PROMPT_DEF_BODY" "$PROMPT_DEF_OVERRIDDEN" \
+                    "$PROMPT_DEF_DEFAULT_CATEGORY" "$PROMPT_DEF_DEFAULT_NAME" "$PROMPT_DEF_DEFAULT_TARGETS" \
+                    "$PROMPT_DEF_DEFAULT_TARGET_SOURCE" "$PROMPT_DEF_DEFAULT_REFERENCES" \
+                    "$PROMPT_DEF_DEFAULT_REFERENCE_SOURCE" "$PROMPT_DEF_DEFAULT_BODY")"
+            else
+                local custom_index custom_record custom_id custom_category64 custom_name64 custom_targets custom_target_source custom_references custom_reference_source custom_body64 custom_body
+                custom_id="${menu_ids[index]}"; custom_index=-1
+                for custom_index in "${!CUSTOM_IDS[@]}"; do [[ "${CUSTOM_IDS[custom_index]}" == "$custom_id" ]] && break; done
+                IFS=$'\t' read -r custom_id custom_category64 custom_name64 custom_targets custom_target_source custom_references custom_reference_source custom_body64 <<< "${CUSTOM_RECORDS[custom_index]}"
+                custom_body=$(decode_prompt_body "$custom_body64" && printf '\034') || return 1
+                custom_body="${custom_body%$'\034'}"
+                edit_records+="${edit_records:+$'\n'}$(encode_prompt_edit_record "$index" custom "$custom_id" \
+                    "${CUSTOM_CATEGORIES[custom_index]}" "${CUSTOM_NAMES[custom_index]}" "$custom_targets" "$custom_target_source" \
+                    "$custom_references" "$custom_reference_source" "$custom_body" No \
+                    "${CUSTOM_CATEGORIES[custom_index]}" "${CUSTOM_NAMES[custom_index]}" "$custom_targets" "$custom_target_source" \
+                    "$custom_references" "$custom_reference_source" "$custom_body")"
+            fi
+        done
+
+        selected=$(printf '%s\n' "${menu_entries[@]}" | rofi -dmenu -i -no-custom -format i \
+            -prompt-actions "$action_rows" -prompt-edit-records "$edit_records" \
+            -prompt-edit-categories "$(printf '%s\n' "${PROMPT_CATEGORIES[@]}" | base64 -w 0)" \
+            -p "$prompt" -matching fuzzy) || return 1
+
+        if [[ "$selected" == $'\034EDIT\034'* ]]; then
+            edit_payload="${selected#$'\034EDIT\034'}"
+            IFS=$'\t' read -r edit_kind edit_id category64 name64 targets target_source references reference_source body64 disposition <<< "$edit_payload"
+            old_category=""
+            if [[ "$edit_kind" == custom ]]; then
+                for index in "${!CUSTOM_IDS[@]}"; do [[ "${CUSTOM_IDS[index]}" == "$edit_id" ]] && old_category="${CUSTOM_CATEGORIES[index]}" && break; done
+            elif [[ "$edit_kind" == builtin ]]; then
+                builtin_prompt_definition "$edit_id" && apply_builtin_prompt_override "$edit_id"
+                old_category="$PROMPT_DEF_CATEGORY"
+            fi
+            if save_prompt_edit "$edit_kind" "$edit_id" "$category64" "$name64" "$targets" "$target_source" \
+                "$references" "$reference_source" "$body64" "$disposition"; then
+                new_category=$(printf '%s' "$category64" | base64 -d)
+                if [[ "$new_category" != "$old_category" ]]; then
+                    printf '\034CATEGORY_CHANGED\n'
+                    return 0
+                fi
+            fi
+            continue
         fi
+
+        [[ "$selected" =~ ^[0-9]+$ ]] && ((selected < ${#menu_entries[@]})) || return 1
+        if [[ "${menu_kinds[selected]}" == custom ]]; then
+            printf '\034%s\n' "${menu_ids[selected]}"
+        elif [[ "${menu_overridden[selected]}" == Yes ]]; then
+            printf '\034BUILTIN\034%s\n' "${menu_ids[selected]}"
+        else
+            printf '%s\n' "${menu_actions[selected]}"
+        fi
+        return 0
     done
-    if ((${#saved_ids[@]} == 0)); then
-        printf '%s\n' "${entries[@]}" | rofi -dmenu -i -no-custom -p "$prompt" -matching fuzzy
-        return
-    fi
-    selected=$(printf '%s\n' "${entries[@]}" | rofi -dmenu -i -no-custom -format i -p "$prompt" -matching fuzzy) || return 1
-    [[ "$selected" =~ ^[0-9]+$ ]] && ((selected < ${#entries[@]})) || return 1
-    if ((selected < $#)); then
-        printf '%s\n' "${entries[selected]}"
-    else
-        printf '\034%s\n' "${saved_ids[selected - $#]}"
-    fi
+}
+
+handle_prompt_submenu_selection() {
+    local selection="$1"
+    case "$selection" in
+        $'\034CATEGORY_CHANGED') return 3 ;;
+        $'\034BUILTIN\034'*) run_builtin_prompt_override "${selection#$'\034BUILTIN\034'}"; return 2 ;;
+        $'\034'*) run_saved_prompt "${selection#$'\034'}"; return 2 ;;
+        *) return 0 ;;
+    esac
 }
 
 show_agents_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "AGENTS.md:" "$AGENTS_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     case "$chosen_action" in
         "$AGENTS_ACTION") copy_and_paste_prompt "$(make_agents_prompt)"; return 2 ;;
         *) return 0 ;;
@@ -1331,7 +1701,8 @@ show_filepath_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "FILEPATH.md:" "$LIST_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     [[ "$chosen_action" == "$LIST_ACTION" ]] || return 0
     copy_and_paste_prompt "$(make_list_prompt)"
     return 2
@@ -1341,7 +1712,8 @@ show_state_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "STATE.md:" "$CREATE_STATE_ACTION" "$STATE_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     case "$chosen_action" in
         "$CREATE_STATE_ACTION") copy_and_paste_prompt "$(make_create_state_prompt)"; return 2 ;;
         "$STATE_ACTION") copy_and_paste_prompt "$(make_state_update_prompt)"; return 2 ;;
@@ -1353,7 +1725,8 @@ show_agent_report_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "AGENT_REPORT.md:" "$CREATE_AGENT_REPORT_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     [[ "$chosen_action" == "$CREATE_AGENT_REPORT_ACTION" ]] || return 0
     copy_and_paste_prompt "$(make_agent_report_prompt)"
     return 2
@@ -1363,7 +1736,8 @@ show_task_plan_prompts_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "TASK_PLAN.md:" "$CREATE_TASK_PLAN_ACTION" "$EXEC_TASK_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     case "$chosen_action" in
         "$CREATE_TASK_PLAN_ACTION") copy_and_paste_prompt "$(make_task_plan_prompt)"; return 2 ;;
         "$EXEC_TASK_ACTION") copy_and_paste_prompt "$(make_exec_task_prompt)"; return 2 ;;
@@ -1375,7 +1749,8 @@ show_theory_guide_sections_menu() {
     local chosen_action
 
     chosen_action=$(show_prompt_submenu "Theory Guide Sections:" "$CREATE_THEORY_GUIDE_SECTIONS_ACTION" "$UPDATE_THEORY_GUIDE_SECTIONS_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     case "$chosen_action" in
         "$CREATE_THEORY_GUIDE_SECTIONS_ACTION") copy_and_paste_prompt "$(make_theory_guide_sections_prompt)"; return 2 ;;
         "$UPDATE_THEORY_GUIDE_SECTIONS_ACTION") copy_and_paste_prompt "$(make_update_theory_guide_sections_prompt)"; return 2 ;;
@@ -1388,7 +1763,8 @@ show_markdown_prompts_menu() {
     local file_path
 
     chosen_action=$(show_prompt_submenu "Markdown:" "$FIX_MARKDOWN_ACTION" "$SCIENTIFIC_COPY_EDITOR_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     case "$chosen_action" in
         "$FIX_MARKDOWN_ACTION")
             select_prompt_target_files || return 0
@@ -1413,7 +1789,8 @@ show_cpp_prompts_menu() {
     local file_path
 
     chosen_action=$(show_prompt_submenu "C++:" "$FIX_COMPILER_ACTION" "$REFACTOR_ACTION" "$REWRITE_ACTION" "$CLASS_PIPELINE_ACTION" "$FUNCTION_PIPELINE_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     case "$chosen_action" in
         "$FIX_COMPILER_ACTION")
             select_prompt_target_files || return 0
@@ -1459,7 +1836,8 @@ show_cfd_prompts_menu() {
     local file_path
 
     chosen_action=$(show_prompt_submenu "CFD:" "$FIX_LOGIC_ACTION" "$PROJECT_PIPELINE_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     case "$chosen_action" in
         "$FIX_LOGIC_ACTION")
             select_prompt_target_files || return 0
@@ -1491,7 +1869,8 @@ show_file_operations_menu() {
     local file_path
 
     chosen_action=$(show_prompt_submenu "File Operations:" "$SYNC_ADAPT_ACTION" "$BACKUP_FILE_ACTION" "$RESTORE_FILE_ACTION") || return 0
-    if [[ "$chosen_action" == $'\034'* ]]; then run_saved_prompt "${chosen_action#$'\034'}"; return 2; fi
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
     case "$chosen_action" in
         "$SYNC_ADAPT_ACTION")
             local SYNC_FILE_MENU_LIST="$FILE_MENU_LIST" SYNC_SELECTED_FILES="" SYNC_SELECTED_SECTIONS=""
@@ -1640,10 +2019,11 @@ show_main_project_prompts_menu() {
         done
         ((category_found)) || return 0
         saved_choice=$(show_prompt_submenu "$chosen_action:") || continue
-        if [[ "$saved_choice" == $'\034'* ]]; then
-            run_saved_prompt "${saved_choice#$'\034'}"
-            return 0
-        fi
+        handle_prompt_submenu_selection "$saved_choice"
+        case "$?" in
+            2) return 0 ;;
+            3) continue ;;
+        esac
     done
 }
 

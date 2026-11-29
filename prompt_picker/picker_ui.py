@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Persistent GTK front end for the Bash picker's menu requests."""
+import base64
 import json
 import os
 import signal
@@ -150,6 +151,32 @@ def menu_row_value(items, row_index, by_index=False, multi=False):
     return str(row_index) if by_index else items[row_index]
 
 
+def decode_prompt_edit_record(record):
+    """Decode one shell-provided prompt descriptor for the Edit dialog."""
+    fields = record.split('\t')
+    if len(fields) != 18:
+        return None
+
+    def decoded(value):
+        return base64.b64decode(value.encode('ascii')).decode('utf-8')
+
+    try:
+        return {
+            'row': int(fields[0]), 'kind': fields[1], 'id': fields[2],
+            'category': decoded(fields[3]), 'name': decoded(fields[4]),
+            'targets': fields[5], 'target_source': fields[6],
+            'references': fields[7], 'reference_source': fields[8],
+            'body': '' if fields[9] == '-' else decoded(fields[9]),
+            'overridden': fields[10] == 'Yes',
+            'default_category': decoded(fields[11]), 'default_name': decoded(fields[12]),
+            'default_targets': fields[13], 'default_target_source': fields[14],
+            'default_references': fields[15], 'default_reference_source': fields[16],
+            'default_body': decoded(fields[17]),
+        }
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
 def run_window(script):
     import gi
     gi.require_version('Gtk', '3.0')
@@ -169,6 +196,9 @@ def run_window(script):
             self.target = 0
             self.generation = 0
             self.pending = None
+            self.repeat_rewind = 0
+            self.prompt_action_rows = set()
+            self.prompt_action_press = None
             self.multi_done_revealed = False
             self.process = None
             self.closing = False
@@ -193,11 +223,27 @@ def run_window(script):
             self.entry.connect('key-press-event', self.key_pressed)
             self.entry.connect('changed', self.filter_changed)
             box.pack_start(self.entry, False, False, 0)
-            self.model = Gtk.ListStore(str, int)
+            self.model = Gtk.ListStore(str, int, str, str)
             self.view = Gtk.TreeView(model=self.model)
             self.view.set_headers_visible(False)
-            self.view.append_column(Gtk.TreeViewColumn('', Gtk.CellRendererText(), text=0))
+            self.prompt_column = Gtk.TreeViewColumn('', Gtk.CellRendererText(), text=0)
+            self.prompt_column.set_expand(True)
+            self.view.append_column(self.prompt_column)
+            edit_renderer = Gtk.CellRendererText()
+            edit_renderer.set_property('foreground', '#3465a4')
+            edit_renderer.set_padding(5, 2)
+            self.edit_column = Gtk.TreeViewColumn('', edit_renderer, text=2)
+            self.edit_column.set_sizing(Gtk.TreeViewColumnSizing.AUTOSIZE)
+            self.view.append_column(self.edit_column)
+            delete_renderer = Gtk.CellRendererText()
+            delete_renderer.set_property('foreground', '#a40000')
+            delete_renderer.set_padding(5, 2)
+            self.delete_column = Gtk.TreeViewColumn('', delete_renderer, text=3)
+            self.delete_column.set_sizing(Gtk.TreeViewColumnSizing.AUTOSIZE)
+            self.view.append_column(self.delete_column)
             self.view.connect('key-press-event', self.key_pressed)
+            self.view.connect('button-press-event', self.prompt_action_button_press)
+            self.view.connect('button-release-event', self.prompt_action_button_release)
             self.view.connect('row-activated', self.row_activated)
             scroller = Gtk.ScrolledWindow()
             scroller.add(self.view)
@@ -351,8 +397,13 @@ def run_window(script):
             if self.closing or request['generation'] != str(self.generation):
                 conn.close()
                 return False
-            index = self.requests
-            self.requests += 1
+            if self.repeat_rewind:
+                index = max(0, self.requests - self.repeat_rewind)
+                self.requests = index + 1
+                self.repeat_rewind = 0
+            else:
+                index = self.requests
+                self.requests += 1
             previous = self.history.prepare(index, request)
             if index < self.target:
                 if previous['value'] is None:
@@ -378,6 +429,29 @@ def run_window(script):
             self.final_summary = args[args.index('-summary') + 1] if '-summary' in args else ''
             self.custom = '-no-custom' not in args
             self.fuzzy = '-matching' in args and args[args.index('-matching') + 1] == 'fuzzy'
+            self.prompt_edit_records = {}
+            if '-prompt-edit-records' in args:
+                for record_line in args[args.index('-prompt-edit-records') + 1].splitlines():
+                    record = decode_prompt_edit_record(record_line)
+                    if record:
+                        self.prompt_edit_records[record['row']] = record
+            self.prompt_edit_categories = []
+            if '-prompt-edit-categories' in args:
+                try:
+                    category_text = base64.b64decode(
+                        args[args.index('-prompt-edit-categories') + 1].encode('ascii')
+                    ).decode('utf-8')
+                    self.prompt_edit_categories = [item for item in category_text.splitlines() if item]
+                except (ValueError, UnicodeDecodeError):
+                    self.prompt_edit_categories = []
+            self.prompt_action_rows = set()
+            if '-prompt-actions' in args:
+                action_rows = args[args.index('-prompt-actions') + 1].split(',')
+                self.prompt_action_rows = {
+                    int(row) for row in action_rows
+                    if row.isdigit() and int(row) < len(request['items'])
+                }
+            self.prompt_action_press = None
             self.label.set_text(self.title)
             if self.multi:
                 self.resize(900, max(500, self.get_size()[1]))
@@ -428,7 +502,12 @@ def run_window(script):
                     continue
                 display = (self.multi_selection.display(index)
                            if self.multi and index >= self.multi_start else item)
-                row = self.model.append([display, index])
+                has_prompt_actions = index in self.prompt_action_rows
+                row = self.model.append([
+                    display, index,
+                    '[Edit]' if has_prompt_actions else '',
+                    '[Delete]' if has_prompt_actions else '',
+                ])
                 value = str(index) if self.by_index else item
                 if preferred == (index if self.multi else value):
                     match_row = row
@@ -470,6 +549,196 @@ def run_window(script):
                 self.toggle_current()
             else:
                 self.accept_single() if self.multi else self.accept()
+
+        def prompt_action_at(self, x, y):
+            hit = self.view.get_path_at_pos(int(x), int(y))
+            if not hit:
+                return None
+            path, column, _cell_x, _cell_y = hit
+            if column == self.edit_column:
+                action = 'Edit'
+            elif column == self.delete_column:
+                action = 'Delete'
+            else:
+                return None
+            model_iter = self.model.get_iter(path)
+            index = int(self.model[model_iter][1])
+            if index not in self.prompt_action_rows:
+                return None
+            return path.to_string(), index, action
+
+        def prompt_action_button_press(self, _view, event):
+            if event.button != 1:
+                return False
+            action = self.prompt_action_at(event.x, event.y)
+            if action is None:
+                self.prompt_action_press = None
+                return False
+            self.prompt_action_press = action
+            return True
+
+        def prompt_action_button_release(self, _view, event):
+            if self.prompt_action_press is None:
+                return False
+            pressed = self.prompt_action_press
+            self.prompt_action_press = None
+            if event.button != 1:
+                return True
+            released = self.prompt_action_at(event.x, event.y)
+            if released == pressed:
+                _path, index, action = pressed
+                self.show_prompt_action(action, self.request['items'][index], index)
+            return True
+
+        def show_prompt_action(self, action, name, index=None):
+            record = self.prompt_edit_records.get(index)
+            if action == 'Edit' and record:
+                self.edit_prompt_dialog(record)
+                return
+            dialog = Gtk.MessageDialog(
+                transient_for=self, flags=Gtk.DialogFlags.MODAL,
+                message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK,
+                text=f'{action} clicked for: {name}')
+            dialog.run()
+            dialog.destroy()
+
+        def edit_prompt_dialog(self, record):
+            dialog = Gtk.Dialog(title=f"Edit Prompt: {record['name']}",
+                                transient_for=self, flags=Gtk.DialogFlags.MODAL)
+            dialog.set_default_size(900, 760)
+            dialog.set_resizable(True)
+            dialog.add_button('Cancel', Gtk.ResponseType.CANCEL)
+            if record['kind'] == 'builtin' and record['overridden']:
+                dialog.add_button('Reset to Default', Gtk.ResponseType.APPLY)
+            dialog.add_button('Save', Gtk.ResponseType.OK)
+
+            content = dialog.get_content_area()
+            content.set_border_width(12)
+            content.set_spacing(8)
+            grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+            grid.set_hexpand(True)
+            grid.set_vexpand(True)
+            content.pack_start(grid, True, True, 0)
+
+            name_entry = Gtk.Entry()
+            name_entry.set_text(record['name'])
+            grid.attach(Gtk.Label(label='Prompt Name:', xalign=0), 0, 0, 1, 1)
+            grid.attach(name_entry, 1, 0, 1, 1)
+
+            category_combo = Gtk.ComboBoxText.new_with_entry()
+            for category in self.prompt_edit_categories:
+                category_combo.append_text(category)
+            category_entry = category_combo.get_child()
+            category_entry.set_text(record['category'])
+            grid.attach(Gtk.Label(label='Category:', xalign=0), 0, 1, 1, 1)
+            grid.attach(category_combo, 1, 1, 1, 1)
+
+            source_options = ('FILEPATH.md', 'Theory_Guide_Sections.md', 'Both')
+            targets_check = Gtk.CheckButton(label='Has Targets?')
+            targets_check.set_active(record['targets'] == 'Yes')
+            target_source = Gtk.ComboBoxText()
+            for option in source_options:
+                target_source.append_text(option)
+            target_source.set_active(source_options.index(record['target_source'])
+                                     if record['target_source'] in source_options else 0)
+            target_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            target_row.pack_start(targets_check, False, False, 0)
+            target_row.pack_start(target_source, True, True, 0)
+            grid.attach(Gtk.Label(label='Targets:', xalign=0), 0, 2, 1, 1)
+            grid.attach(target_row, 1, 2, 1, 1)
+            target_source.set_sensitive(targets_check.get_active())
+            targets_check.connect('toggled',
+                                  lambda check: target_source.set_sensitive(check.get_active()))
+
+            references_check = Gtk.CheckButton(label='Has References?')
+            references_check.set_active(record['references'] == 'Yes')
+            reference_source = Gtk.ComboBoxText()
+            for option in source_options:
+                reference_source.append_text(option)
+            reference_source.set_active(source_options.index(record['reference_source'])
+                                        if record['reference_source'] in source_options else 0)
+            reference_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            reference_row.pack_start(references_check, False, False, 0)
+            reference_row.pack_start(reference_source, True, True, 0)
+            grid.attach(Gtk.Label(label='References:', xalign=0), 0, 3, 1, 1)
+            grid.attach(reference_row, 1, 3, 1, 1)
+            reference_source.set_sensitive(references_check.get_active())
+            references_check.connect('toggled',
+                                     lambda check: reference_source.set_sensitive(check.get_active()))
+
+            grid.attach(Gtk.Label(label='Prompt Body:', xalign=0, valign=Gtk.Align.START),
+                        0, 4, 1, 1)
+            body_view = Gtk.TextView()
+            body_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            body_view.get_buffer().set_text(record['body'])
+            body_scroller = Gtk.ScrolledWindow()
+            body_scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            body_scroller.set_size_request(-1, 340)
+            body_scroller.set_hexpand(True)
+            body_scroller.set_vexpand(True)
+            body_scroller.add(body_view)
+            grid.attach(body_scroller, 1, 4, 1, 1)
+
+            error_label = Gtk.Label(xalign=0)
+            error_label.set_line_wrap(True)
+            content.pack_start(error_label, False, False, 0)
+            reset_selected = False
+            dialog.show_all()
+            target_source.set_sensitive(targets_check.get_active())
+            reference_source.set_sensitive(references_check.get_active())
+            while True:
+                response = dialog.run()
+                if response == Gtk.ResponseType.APPLY:
+                    name_entry.set_text(record['default_name'])
+                    category_entry.set_text(record['default_category'])
+                    targets_check.set_active(record['default_targets'] == 'Yes')
+                    target_source.set_active(source_options.index(record['default_target_source'])
+                                             if record['default_target_source'] in source_options else 0)
+                    references_check.set_active(record['default_references'] == 'Yes')
+                    reference_source.set_active(source_options.index(record['default_reference_source'])
+                                                if record['default_reference_source'] in source_options else 0)
+                    body_view.get_buffer().set_text(record['default_body'])
+                    reset_selected = True
+                    error_label.set_text('Defaults shown. Save to remove the stored override.')
+                    continue
+                if response != Gtk.ResponseType.OK:
+                    dialog.destroy()
+                    return
+
+                name_value = name_entry.get_text().strip()
+                category_value = category_entry.get_text().strip()
+                if not name_value or '\n' in name_value:
+                    error_label.set_text('Prompt Name must be non-empty and fit on one line.')
+                    continue
+                if not category_value or '\n' in category_value:
+                    error_label.set_text('Category must be non-empty and fit on one line.')
+                    continue
+                buffer = body_view.get_buffer()
+                body_value = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
+                reset_to_default = (reset_selected and
+                                    name_value == record['default_name'] and
+                                    category_value == record['default_category'] and
+                                    targets_check.get_active() == (record['default_targets'] == 'Yes') and
+                                    (target_source.get_active_text() if targets_check.get_active() else '-') == record['default_target_source'] and
+                                    references_check.get_active() == (record['default_references'] == 'Yes') and
+                                    (reference_source.get_active_text() if references_check.get_active() else '-') == record['default_reference_source'] and
+                                    body_value == record['default_body'])
+                fields = [record['kind'], record['id'],
+                          base64.b64encode(category_value.encode()).decode('ascii'),
+                          base64.b64encode(name_value.encode()).decode('ascii'),
+                          'Yes' if targets_check.get_active() else 'No',
+                          target_source.get_active_text() if targets_check.get_active() else '-',
+                          'Yes' if references_check.get_active() else 'No',
+                          reference_source.get_active_text() if references_check.get_active() else '-',
+                          base64.b64encode(body_value.encode()).decode('ascii') or '-',
+                          'Reset' if reset_to_default else 'Save']
+                value = '\x1cEDIT\x1c' + '\t'.join(fields)
+                self.repeat_rewind = 2 if category_value != record['category'] else 1
+                dialog.destroy()
+                if self.pending:
+                    conn, self.pending = self.pending, None
+                    self.reply(conn, value)
+                return
 
         def update_selection_summary(self):
             if not getattr(self, 'multi', False):

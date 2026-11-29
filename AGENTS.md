@@ -55,6 +55,14 @@ Run `python3 -m unittest discover -s tests` for the focused picker tests. On an 
 
 Git history contains multiple commits, with many messages using a `type(scope): summary` form; no formal commit convention is enforced. Use a short imperative summary (for example, `Improve clipboard fallback`). Pull requests should explain the user-visible change, list manual or automated checks performed, and include screenshots for visible menu changes when useful. Link related issues when applicable.
 
+## Prompt Edit and Override Behavior
+
+Prompt-row Edit persistently changes a saved definition. A custom prompt edit replaces the record with the same stable ID and preserves other records; name, category, target and reference settings, and body can all change. The shell reloads the saved records after a successful edit and rebuilds the menu, so moved prompts appear in their new category and row indexes refer to the current entries.
+
+Editing a built-in prompt writes a user-local override keyed by the built-in prompt ID. The override's name, category, target and reference settings, and body take precedence when building the menu and running that prompt. The base prompt definition in prompt_picker.sh remains unchanged. Reset to Default fills the editor with the base definition and removes the override only when the user saves; canceling the dialog leaves it stored. This persistent row action is distinct from Prompt action → Modify Prompt, which edits only the assembled prompt for the current run.
+
+Custom definitions and built-in overrides are stored outside the repository in custom-prompts.tsv and builtin-overrides.tsv under XDG_CONFIG_HOME, or under ~/.config/prompt-picker when XDG_CONFIG_HOME is unset.
+
 ## Keeping This Guide Current
 
 For every project change, check this `AGENTS.md` and `FILEPATH.md` as part of the same work. Update this guide whenever the change adds or alters project structure, build or test commands, dependencies, coding conventions, or contribution workflows. Update `FILEPATH.md` for every project file addition, deletion, rename, move, or type change, following the rules above. Keep both accurate for the repository after the change; do not finish a change while either file contains stale guidance or paths.

@@ -92,6 +92,10 @@ The **Markdown → Fix** prompt applies the formatting rules in `Markdown_Rules.
 
 The Git menu can create commit, push, branch, and file operation prompts. It generates prompt text; it does not execute Git commands itself. File remove, rename, and move actions collect paths and generate a prompt for an AI assistant.
 
+## Persistent prompt editing
+
+The prompt-row **Edit** control saves a definition for later runs; **Modify Prompt** edits only an already assembled prompt for the current run. A custom edit replaces the matching saved record and keeps the other custom prompts intact. Saving a built-in edit creates or replaces an override keyed by the built-in prompt ID. Its name, category, target and reference settings, and body take precedence in the menu and when the prompt runs, even if the override is moved to another category. The base template in the shell script remains unchanged. **Reset to Default** restores the base values in the editor and removes the override only after **Save**; canceling leaves the stored override unchanged. After saving, the menu is rebuilt from the saved data so its displayed rows and edit indexes stay aligned.
+
 ## Tests
 
 Run `python3 -m unittest discover -s tests` from the repository root for the non-GUI tests. To also run the X11 integration tests on a Cinnamon desktop, use `PICKER_GUI_TESTS=1 python3 -m unittest discover -s tests`. The GUI tests open and focus picker windows and send keyboard events; they also require `xdotool` and, for the close test, `wmctrl`.

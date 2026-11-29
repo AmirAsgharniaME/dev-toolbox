@@ -30,6 +30,10 @@ The C++ and CFD entries are prompt templates for whichever project is selected i
 
 The desktop flows are designed for Linux with an X11 session. See each utility's README for its required packages, clipboard and paste behavior, and setup details.
 
+## Prompt editing
+
+Prompt-row **Edit** is a separate, persistent workflow from **Modify Prompt**. It can change a custom prompt's name, category, target and reference settings, and body while preserving other saved prompts. Editing a built-in saves a per-user override keyed by its built-in ID; the picker displays and executes the override, including after a category move, while leaving the base template unchanged. **Reset to Default** fills in the built-in values and removes the override only when saved. Cancel leaves the saved definition unchanged. Custom definitions and overrides are stored in custom-prompts.tsv and builtin-overrides.tsv in the configuration directory.
+
 ## Setup notes
 
 - **Prompt Picker** needs Bash 4+, Python 3 with PyGObject and GTK 3, and a clipboard tool (`xclip` or `xsel`). `xdotool` enables active-window detection and automatic paste. `xprop` and `notify-send` are optional. Saved prompt management also uses `base64`, `flock`, `mktemp`, and `mv`.

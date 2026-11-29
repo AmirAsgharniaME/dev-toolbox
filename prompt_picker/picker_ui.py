@@ -358,9 +358,8 @@ def run_window(script):
                 pass
             conn.close()
 
-        def receive_multiline(self, conn, request):
-            dialog = Gtk.Dialog(title=request.get('arguments', [])[request.get('arguments', []).index('-p') + 1]
-                                if '-p' in request.get('arguments', []) else 'Edit prompt',
+        def receive_prompt_body(self, conn):
+            dialog = Gtk.Dialog(title='Prompt Body',
                                 transient_for=self, flags=Gtk.DialogFlags.MODAL)
             dialog.set_default_size(1000, 700)
             dialog.set_resizable(True)
@@ -372,10 +371,6 @@ def run_window(script):
             view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
             view.set_vexpand(True)
             view.set_hexpand(True)
-            initial = request.get('arguments', [])
-            if '-mesg' in initial:
-                buffer = view.get_buffer()
-                buffer.set_text(initial[initial.index('-mesg') + 1])
             scroller = Gtk.ScrolledWindow()
             scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
             scroller.add(view)
@@ -417,7 +412,11 @@ def run_window(script):
             self.request = request
             args = request['arguments']
             if '-multiline' in args:
-                return self.receive_multiline(conn, request)
+                prompt_index = args.index('-p') + 1 if '-p' in args else len(args)
+                if prompt_index >= len(args) or args[prompt_index] != 'Prompt Body:':
+                    conn.close()
+                    return False
+                return self.receive_prompt_body(conn)
             self.title = args[args.index('-p') + 1] if '-p' in args else 'Select:'
             if os.environ.get('PICKER_DEBUG'):
                 print('MENU', index, self.title, request['items'], file=sys.stderr, flush=True)

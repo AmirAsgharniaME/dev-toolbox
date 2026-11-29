@@ -622,7 +622,7 @@ report_prompt_error() {
 }
 
 copy_and_paste_prompt() {
-    local prompt="$1" require_confirmation="${2:-1}"
+    local prompt="$1"
     local window_class="" paste_key="shift+Insert" clipboard_tool clipboard_text
     local primary_ok=0 focused_win=""
     local target_reference_block
@@ -639,29 +639,12 @@ copy_and_paste_prompt() {
     fi
 
     # Keep final execution separate from navigating between stages.
-    local prompt_key="$prompt" confirmation modified_prompt replacement_instruction
+    local prompt_key="$prompt" confirmation
     local -a confirmation_args=(-dmenu -i -no-custom -p "Prompt action:" -matching normal)
     [[ -n "$SELECTION_SUMMARY" ]] && confirmation_args+=(-summary "$SELECTION_SUMMARY")
-    confirmation=$(printf '%s\n' "Generate prompt" "Modify Prompt" | rofi "${confirmation_args[@]}") || return 1
+    confirmation=$(printf '%s\n' "Generate prompt" | rofi "${confirmation_args[@]}") || return 1
     case "$confirmation" in
         "Generate prompt") ;;
-        "Modify Prompt")
-            modified_prompt=$(rofi -dmenu -i -multiline -p "Modify Prompt:" -mesg "$prompt" -matching normal) || return 1
-            if [[ -z "$modified_prompt" ]]; then
-                report_prompt_error "Replacement prompt is empty; nothing was copied or pasted."
-                return 1
-            fi
-            replacement_instruction=$(cat <<EOF
-Replace only the existing prompt template for the exact selected prompt "${PROMPT_IDENTITY:-currently selected prompt}" with the complete replacement text below.
-
-Replacement prompt:
-${modified_prompt}
-
-Preserve the rest of prompt_picker.sh, all other prompt templates, menu structure, behavior, paths, and arguments unchanged. Do not inspect, edit, or update any README or README.md files.
-EOF
-)
-            prompt="$replacement_instruction"
-            ;;
         *) return 1 ;;
     esac
 
@@ -1537,7 +1520,7 @@ run_prompt_with_settings() {
         block+=$'\n\nTreat `Theory_Guide_Sections.md` as an index only. Locate each selected heading and anchor in `Theory_Guide.md`; restrict inspection or editing to its section range, ending before the next heading of the same or higher level. When parent and nested sections overlap, respect the explicit boundaries and process the overlap only once.'
     fi
     [[ -n "$block" ]] && body+=$'\n\n'"$block"
-    local SELECTION_SUMMARY="" PROMPT_IDENTITY="$category > $name"
+    local SELECTION_SUMMARY=""
     copy_and_paste_prompt "$body" 1 0
 }
 
@@ -1570,12 +1553,6 @@ show_prompt_submenu() {
     shift
     local -a default_entries=("$@") menu_entries=() menu_kinds=() menu_ids=() menu_actions=() menu_overridden=()
     local -a selected_builtin_ids=()
-
-    if [[ -n "${PROMPT_CATEGORY:-}" ]]; then
-        PROMPT_IDENTITY="$PROMPT_CATEGORY > $prompt"
-    else
-        PROMPT_IDENTITY="$prompt"
-    fi
 
     while true; do
         menu_entries=(); menu_kinds=(); menu_ids=(); menu_actions=(); menu_overridden=(); selected_builtin_ids=()
@@ -1946,8 +1923,6 @@ show_main_project_prompts_menu() {
         ) || return 0
         [[ -n "$chosen_action" ]] || return 0
         PROMPT_CATEGORY="$chosen_action"
-        PROMPT_IDENTITY="$chosen_action"
-
         if [[ "$chosen_action" == "Add Prompt" ]]; then
             add_custom_prompt
             [[ "$?" -eq 2 ]] && return 0

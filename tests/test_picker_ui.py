@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 import os
@@ -17,6 +18,344 @@ spec.loader.exec_module(picker)
 
 def request(*items):
     return {'arguments': ['-dmenu'], 'items': list(items)}
+
+
+class PromptDeletePayloadTests(unittest.TestCase):
+    def test_confirmation_names_prompt_and_cancel_has_no_delete_payload(self):
+        record = {'kind': 'custom', 'id': 'custom-1', 'name': 'Named Custom Prompt'}
+        message, button = picker.prompt_delete_confirmation(record)
+        self.assertIn('Named Custom Prompt', message)
+        self.assertEqual(button, 'Delete')
+        self.assertIsNone(picker.delete_prompt_action_payload(
+            record, 'cancel', 'yes'))
+        self.assertEqual(picker.delete_prompt_action_payload(
+            record, 'yes', 'yes'), '\x1cDELETE\x1ccustom\tcustom-1')
+
+    def test_builtin_confirmation_explains_hiding_and_restoration(self):
+        record = {'kind': 'builtin', 'id': 'agents.update', 'name': 'Edited AGENTS'}
+        message, button = picker.prompt_delete_confirmation(record)
+        self.assertIn('Edited AGENTS', message)
+        self.assertIn('base definition', message)
+        self.assertIn('Restore Hidden Prompts', message)
+        self.assertEqual(button, 'Hide')
+
+
+class PromptDeleteFlowTests(unittest.TestCase):
+    script = Path(__file__).resolve().parents[1] / 'prompt_picker' / 'prompt_picker.sh'
+    ui_script = script.with_name('picker_ui.py')
+
+    @staticmethod
+    def menu_title(request):
+        args = request['arguments']
+        return args[args.index('-p') + 1] if '-p' in args else ''
+
+    @staticmethod
+    def encoded(value):
+        return base64.b64encode(value.encode()).decode()
+
+    def custom_record(self, prompt_id, category, name, body):
+        return '\t'.join((prompt_id, self.encoded(category), self.encoded(name),
+                          'No', '-', 'No', '-', self.encoded(body)))
+
+    def builtin_override(self, prompt_id, category, name, body):
+        return self.custom_record(prompt_id, category, name, body)
+
+    def run_picker(self, config_home, choose):
+        with tempfile.TemporaryDirectory(prefix='picker-delete-test-') as directory:
+            root = Path(directory)
+            tool_dir = root / 'tool'
+            tool_dir.mkdir()
+            script_copy = tool_dir / 'prompt_picker.sh'
+            script_copy.write_text(self.script.read_text())
+            (tool_dir / 'picker_ui.py').write_text(self.ui_script.read_text())
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            socket_path = str(root / 'menu.sock')
+            server.bind(socket_path)
+            server.listen(4)
+            server.settimeout(.15)
+            stopped = threading.Event()
+            requests = []
+            errors = []
+
+            def serve():
+                while not stopped.is_set():
+                    try:
+                        connection, _ = server.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with connection:
+                        try:
+                            request_data = json.loads(connection.makefile('rb').readline())
+                            requests.append(request_data)
+                            answer = choose(request_data, len(requests) - 1)
+                            response = ({'cancel': True} if answer is None else
+                                        {'value': answer})
+                            connection.sendall((json.dumps(response) + '\n').encode())
+                        except BaseException as exc:
+                            errors.append(exc)
+                            try:
+                                connection.sendall(b'{"cancel":true}\n')
+                            except OSError:
+                                pass
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            environment = os.environ.copy()
+            environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='',
+                               PICKER_SOCKET=socket_path, PICKER_GENERATION='delete-test',
+                               XDG_CONFIG_HOME=str(config_home))
+            try:
+                process = subprocess.run(['bash', str(script_copy)], cwd=root,
+                                         env=environment, capture_output=True, text=True,
+                                         timeout=10)
+            finally:
+                stopped.set()
+                server.close()
+                thread.join(timeout=1)
+            self.assertFalse(errors, errors)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            return requests, process
+
+    def make_no_list_config(self):
+        return tempfile.TemporaryDirectory(prefix='picker-delete-config-')
+
+    def test_custom_cancel_keeps_storage_unchanged(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        db = Path(config.name) / 'prompt-picker' / 'custom-prompts.tsv'
+        db.parent.mkdir()
+        original = self.custom_record('custom-1', 'Test Category', 'Named Prompt', 'body') + '\n'
+        db.write_text(original)
+        state = {'opened': False}
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                return '2. Prompts'
+            if title == 'Prompts:' and not state['opened']:
+                state['opened'] = True
+                return 'Test Category'
+            if title == 'Test Category:':
+                return None
+            return None
+
+        requests, _process = self.run_picker(config.name, choose)
+        self.assertEqual(db.read_text(), original)
+        submenu = next(item for item in requests
+                       if self.menu_title(item) == 'Test Category:')
+        self.assertIn('-prompt-actions', submenu['arguments'])
+        self.assertIn('Named Prompt', submenu['items'])
+
+    def test_custom_delete_preserves_sibling_and_refreshes_menu(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        db = Path(config.name) / 'prompt-picker' / 'custom-prompts.tsv'
+        db.parent.mkdir()
+        first = self.custom_record('custom-1', 'Test Category', 'First Prompt', 'first body')
+        second = self.custom_record('custom-2', 'Test Category', 'Second Prompt', 'second body')
+        db.write_text(first + '\n' + second + '\n')
+        state = {'opened': False}
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                return '2. Prompts'
+            if title == 'Prompts:' and not state['opened']:
+                state['opened'] = True
+                return 'Test Category'
+            if title == 'Test Category:' and 'First Prompt' in request_data['items']:
+                return '\x1cDELETE\x1ccustom\tcustom-1'
+            return None
+
+        requests, process = self.run_picker(config.name, choose)
+        refreshed = [item for item in requests if self.menu_title(item) == 'Test Category:']
+        self.assertEqual(len(refreshed), 2)
+        self.assertEqual(refreshed[-1]['items'], ['Second Prompt'])
+        self.assertEqual(db.read_text(), second + '\n')
+        self.assertNotIn('first body', db.read_text())
+        self.assertEqual(process.stdout, '')
+        self.assert_stale_prompt_cannot_run(config.name, 'run_saved_prompt "custom-1"',
+                                            'custom prompt no longer exists')
+
+    def test_stale_custom_delete_does_not_remove_another_prompt(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        db = Path(config.name) / 'prompt-picker' / 'custom-prompts.tsv'
+        db.parent.mkdir()
+        first = self.custom_record('custom-1', 'Test Category', 'First Prompt', 'first body')
+        second = self.custom_record('custom-2', 'Test Category', 'Second Prompt', 'second body')
+        original = first + '\n' + second + '\n'
+        db.write_text(original)
+        state = {'opened': False, 'stale_sent': False}
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                return '2. Prompts'
+            if title == 'Prompts:' and not state['opened']:
+                state['opened'] = True
+                return 'Test Category'
+            if title == 'Test Category:' and not state['stale_sent']:
+                state['stale_sent'] = True
+                return '\x1cDELETE\x1ccustom\tmissing-id'
+            return None
+
+        requests, process = self.run_picker(config.name, choose)
+        submenu_requests = [item for item in requests
+                            if self.menu_title(item) == 'Test Category:']
+        self.assertEqual(len(submenu_requests), 2)
+        self.assertEqual(submenu_requests[-1]['items'], ['First Prompt', 'Second Prompt'])
+        self.assertEqual(db.read_text(), original)
+        self.assertIn('missing or has duplicate', process.stderr)
+
+    def test_repeated_custom_delete_id_does_not_remove_sibling(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        db = Path(config.name) / 'prompt-picker' / 'custom-prompts.tsv'
+        db.parent.mkdir()
+        first = self.custom_record('custom-1', 'Test Category', 'First Prompt', 'first body')
+        second = self.custom_record('custom-2', 'Test Category', 'Second Prompt', 'second body')
+        db.write_text(first + '\n' + second + '\n')
+        state = {'opened': False, 'deletes': 0}
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                return '2. Prompts'
+            if title == 'Prompts:' and not state['opened']:
+                state['opened'] = True
+                return 'Test Category'
+            if title == 'Test Category:' and state['deletes'] < 2:
+                state['deletes'] += 1
+                return '\x1cDELETE\x1ccustom\tcustom-1'
+            return None
+
+        requests, process = self.run_picker(config.name, choose)
+        submenu_requests = [item for item in requests
+                            if self.menu_title(item) == 'Test Category:']
+        self.assertEqual(len(submenu_requests), 3)
+        self.assertEqual(submenu_requests[-1]['items'], ['Second Prompt'])
+        self.assertEqual(db.read_text(), second + '\n')
+        self.assertIn('missing or has duplicate', process.stderr)
+
+    def test_deleting_last_custom_prompt_removes_empty_category(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        db = Path(config.name) / 'prompt-picker' / 'custom-prompts.tsv'
+        db.parent.mkdir()
+        db.write_text(self.custom_record('custom-1', 'One-off Category', 'Only Prompt', 'body') + '\n')
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                return '2. Prompts'
+            if title == 'Prompts:' and 'One-off Category' in request_data['items']:
+                return 'One-off Category'
+            if title == 'One-off Category:':
+                return '\x1cDELETE\x1ccustom\tcustom-1'
+            return None
+
+        requests, _process = self.run_picker(config.name, choose)
+        root_menus = [item for item in requests if self.menu_title(item) == 'Prompts:']
+        self.assertGreaterEqual(len(root_menus), 2)
+        self.assertNotIn('One-off Category', root_menus[-1]['items'])
+        self.assertEqual(db.read_text(), '')
+
+    def test_builtin_hide_keeps_override_and_blocks_generation(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        store = Path(config.name) / 'prompt-picker'
+        store.mkdir()
+        overrides = store / 'builtin-overrides.tsv'
+        active = self.builtin_override('agents.update', 'Edited Category', 'Edited AGENTS', 'edited body')
+        other = self.builtin_override('state.create', 'Other Category', 'Other Prompt', 'other body')
+        overrides.write_text(active + '\n' + other + '\n')
+        original = overrides.read_bytes()
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                return '2. Prompts'
+            if title == 'Prompts:' and 'Edited Category' in request_data['items']:
+                return 'Edited Category'
+            if title == 'Edited Category:':
+                return '\x1cDELETE\x1cbuiltin\tagents.update'
+            return None
+
+        requests, _process = self.run_picker(config.name, choose)
+        self.assertEqual((store / 'builtin-hidden.txt').read_text(), 'agents.update\n')
+        self.assertEqual(overrides.read_bytes(), original)
+        root_menus = [item for item in requests if self.menu_title(item) == 'Prompts:']
+        self.assertGreaterEqual(len(root_menus), 2)
+        self.assertNotIn('Edited Category', root_menus[-1]['items'])
+        self.assertIn('Restore Hidden Prompts', root_menus[-1]['items'])
+        self.assert_stale_prompt_cannot_run(config.name,
+                                            'run_builtin_prompt_override "agents.update"',
+                                            'hidden and cannot be run')
+
+    def test_builtin_restore_preserves_active_override_name(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        store = Path(config.name) / 'prompt-picker'
+        store.mkdir()
+        overrides = store / 'builtin-overrides.tsv'
+        active = self.builtin_override('agents.update', 'Edited Category', 'Edited AGENTS', 'edited body')
+        overrides.write_text(active + '\n')
+        original = overrides.read_bytes()
+        state = {'deleted': False, 'category_choices': 0}
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            items = request_data['items']
+            if title == 'No file list found:':
+                return '2. Prompts'
+            if title == 'Prompts:' and 'Edited Category' in items:
+                state['category_choices'] += 1
+                return 'Edited Category' if state['category_choices'] <= 2 else None
+            if (title == 'Edited Category:' and 'Edited AGENTS' in items and
+                    not state['deleted']):
+                state['deleted'] = True
+                return '\x1cDELETE\x1cbuiltin\tagents.update'
+            if title == 'Prompts:' and 'Restore Hidden Prompts' in items:
+                return 'Restore Hidden Prompts'
+            if title == 'Restore hidden prompt:':
+                self.assertIn('Edited AGENTS — Edited Category', items)
+                return '0'
+            if title == 'Prompts:' and 'Edited Category' in items:
+                return 'Edited Category'
+            if title == 'Edited Category:' and 'Edited AGENTS' in items:
+                return None
+            return None
+
+        requests, _process = self.run_picker(config.name, choose)
+        restore_menu = next(item for item in requests
+                            if self.menu_title(item) == 'Restore hidden prompt:')
+        restored_menu = [item for item in requests
+                         if self.menu_title(item) == 'Edited Category:' and
+                         'Edited AGENTS' in item['items']]
+        self.assertEqual(len(restored_menu), 2)
+        self.assertEqual(restore_menu['items'], ['Edited AGENTS — Edited Category'])
+        self.assertEqual(overrides.read_bytes(), original)
+        self.assertFalse((store / 'builtin-hidden.txt').exists())
+        self.assertNotIn('Update', restored_menu[-1]['items'])
+
+    def assert_stale_prompt_cannot_run(self, config_home, invocation, error):
+        marker = '\nif [[ -z "$FILE_PATH" ]]; then\n'
+        source = self.script.read_text().split(marker, 1)[0]
+        with tempfile.TemporaryDirectory(prefix='picker-delete-resolve-') as directory:
+            root = Path(directory)
+            (root / 'prompt_picker.sh').write_text(source + '\n' + invocation + '\n')
+            environment = os.environ.copy()
+            environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='',
+                               XDG_CONFIG_HOME=str(config_home))
+            result = subprocess.run(['bash', str(root / 'prompt_picker.sh')], cwd=root,
+                                    env=environment, capture_output=True, text=True,
+                                    timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertIn(error, result.stderr)
 
 
 class PickerHistoryTests(unittest.TestCase):

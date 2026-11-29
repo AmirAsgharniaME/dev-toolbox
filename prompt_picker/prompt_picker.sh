@@ -128,6 +128,7 @@ DELETE_BRANCH_ACTION="Delete Current Branch"
 GIT_PROMPTS_ACTION="1. Git Prompts"
 MAIN_PROJECT_PROMPTS_ACTION="2. Prompts"
 THEORY_GUIDE_INDEX_ACTION="Theory Guide Sections"
+RESTORE_HIDDEN_PROMPTS_ACTION="Restore Hidden Prompts"
 PROJECT_PIPELINE_ACTION="ApexFVM: The 5-Stage C++ Performance Pipeline for Project"
 CLASS_PIPELINE_ACTION="The 3-Stage C++ Performance Pipeline for Class"
 FUNCTION_PIPELINE_ACTION="The 3-Stage C++ Performance Pipeline for Function"
@@ -1090,6 +1091,7 @@ custom_prompt_storage() {
     CUSTOM_PROMPT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/prompt-picker"
     CUSTOM_PROMPT_DB="$CUSTOM_PROMPT_DIR/custom-prompts.tsv"
     BUILTIN_PROMPT_DB="$CUSTOM_PROMPT_DIR/builtin-overrides.tsv"
+    BUILTIN_HIDDEN_DB="$CUSTOM_PROMPT_DIR/builtin-hidden.txt"
     local utility
     for utility in base64 flock mktemp mv; do
         if ! command -v "$utility" >/dev/null 2>&1; then
@@ -1214,6 +1216,170 @@ load_builtin_prompt_overrides() {
         BUILTIN_OVERRIDE_RECORDS+=("$id"$'\t'"$category64"$'\t'"$name64"$'\t'"$targets"$'\t'"$target_source"$'\t'"$references"$'\t'"$reference_source"$'\t'"$body64")
         BUILTIN_OVERRIDE_CATEGORIES+=("$(printf '%s' "$category64" | base64 -d 2>/dev/null)")
     done < "$BUILTIN_PROMPT_DB"
+}
+
+load_builtin_prompt_hidden() {
+    local id candidate known duplicate
+    BUILTIN_HIDDEN_IDS=()
+    custom_prompt_storage || return 1
+    [[ -f "$BUILTIN_HIDDEN_DB" ]] || return 0
+    while IFS= read -r id || [[ -n "$id" ]]; do
+        [[ -n "$id" ]] || { report_prompt_error "Invalid hidden built-in prompt record."; return 1; }
+        known=0
+        while IFS= read -r candidate; do
+            [[ "$candidate" == "$id" ]] && known=1 && break
+        done < <(builtin_prompt_ids)
+        ((known)) || { report_prompt_error "Unknown hidden built-in prompt ID."; return 1; }
+        duplicate=0
+        for candidate in "${BUILTIN_HIDDEN_IDS[@]}"; do
+            [[ "$candidate" == "$id" ]] && duplicate=1 && break
+        done
+        ((duplicate == 0)) || { report_prompt_error "Duplicate hidden built-in prompt record."; return 1; }
+        BUILTIN_HIDDEN_IDS+=("$id")
+    done < "$BUILTIN_HIDDEN_DB"
+}
+
+builtin_prompt_is_hidden() {
+    local prompt_id="$1" hidden_id
+    for hidden_id in "${BUILTIN_HIDDEN_IDS[@]}"; do
+        [[ "$hidden_id" == "$prompt_id" ]] && return 0
+    done
+    return 1
+}
+
+delete_prompt_record() {
+    local kind="$1" id="$2" known=0 existing_id line temporary lock_fd matches=0
+    custom_prompt_storage || return 1
+    case "$kind" in
+        custom) [[ -n "$id" && "$id" != *[$'\t\n\r']* ]] || { report_prompt_error "Invalid custom prompt ID."; return 1; } ;;
+        builtin)
+            while IFS= read -r existing_id; do
+                [[ "$existing_id" == "$id" ]] && known=1 && break
+            done < <(builtin_prompt_ids)
+            ((known)) || { report_prompt_error "Unknown built-in prompt."; return 1; }
+            ;;
+        *) report_prompt_error "Unknown prompt record type."; return 1 ;;
+    esac
+    (umask 077; mkdir -p -- "$CUSTOM_PROMPT_DIR") || { report_prompt_error "Could not create prompt configuration directory."; return 1; }
+    exec {lock_fd}>"$CUSTOM_PROMPT_DIR/.lock" || { report_prompt_error "Could not lock prompt storage."; return 1; }
+    flock -x "$lock_fd" || { exec {lock_fd}>&-; report_prompt_error "Could not lock prompt storage."; return 1; }
+
+    if [[ "$kind" == custom ]]; then
+        if [[ ! -f "$CUSTOM_PROMPT_DB" ]]; then
+            exec {lock_fd}>&-
+            report_prompt_error "The custom prompt no longer exists."
+            return 1
+        fi
+        temporary=$(mktemp "$CUSTOM_PROMPT_DIR/.prompt-delete.XXXXXXXXXXXX") || {
+            exec {lock_fd}>&-; report_prompt_error "Could not create temporary prompt record."; return 1;
+        }
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            IFS=$'\t' read -r existing_id _ <<< "$line"
+            if [[ "$existing_id" == "$id" ]]; then
+                ((matches += 1))
+                continue
+            fi
+            if ! printf '%s\n' "$line" >> "$temporary"; then
+                rm -f -- "$temporary"; exec {lock_fd}>&-
+                report_prompt_error "Could not preserve existing custom prompts."
+                return 1
+            fi
+        done < "$CUSTOM_PROMPT_DB"
+        if ((matches != 1)); then
+            rm -f -- "$temporary"; exec {lock_fd}>&-
+            report_prompt_error "The custom prompt is missing or has duplicate saved records."
+            return 1
+        fi
+        if mv -f -- "$temporary" "$CUSTOM_PROMPT_DB"; then
+            exec {lock_fd}>&-
+            return 0
+        fi
+    else
+        load_builtin_prompt_hidden || { exec {lock_fd}>&-; return 1; }
+        if builtin_prompt_is_hidden "$id"; then
+            exec {lock_fd}>&-
+            report_prompt_error "The built-in prompt is already hidden."
+            return 1
+        fi
+        temporary=$(mktemp "$CUSTOM_PROMPT_DIR/.prompt-hide.XXXXXXXXXXXX") || {
+            exec {lock_fd}>&-; report_prompt_error "Could not create temporary hidden prompt list."; return 1;
+        }
+        if [[ -f "$BUILTIN_HIDDEN_DB" ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                if ! printf '%s\n' "$line" >> "$temporary"; then
+                    rm -f -- "$temporary"; exec {lock_fd}>&-
+                    report_prompt_error "Could not preserve hidden built-in prompts."
+                    return 1
+                fi
+            done < "$BUILTIN_HIDDEN_DB"
+        fi
+        if ! printf '%s\n' "$id" >> "$temporary"; then
+            rm -f -- "$temporary"; exec {lock_fd}>&-
+            report_prompt_error "Could not hide built-in prompt."
+            return 1
+        fi
+        if mv -f -- "$temporary" "$BUILTIN_HIDDEN_DB"; then
+            exec {lock_fd}>&-
+            return 0
+        fi
+    fi
+
+    rm -f -- "$temporary"
+    exec {lock_fd}>&-
+    report_prompt_error "Could not save prompt deletion."
+    return 1
+}
+
+restore_builtin_prompt() {
+    local id="$1" known=0 existing_id line temporary lock_fd matches=0
+    custom_prompt_storage || return 1
+    while IFS= read -r existing_id; do
+        [[ "$existing_id" == "$id" ]] && known=1 && break
+    done < <(builtin_prompt_ids)
+    ((known)) || { report_prompt_error "Unknown built-in prompt."; return 1; }
+    (umask 077; mkdir -p -- "$CUSTOM_PROMPT_DIR") || { report_prompt_error "Could not create prompt configuration directory."; return 1; }
+    exec {lock_fd}>"$CUSTOM_PROMPT_DIR/.lock" || { report_prompt_error "Could not lock prompt storage."; return 1; }
+    flock -x "$lock_fd" || { exec {lock_fd}>&-; report_prompt_error "Could not lock prompt storage."; return 1; }
+    load_builtin_prompt_hidden || { exec {lock_fd}>&-; return 1; }
+    if ! builtin_prompt_is_hidden "$id"; then
+        exec {lock_fd}>&-
+        report_prompt_error "The built-in prompt is no longer hidden."
+        return 1
+    fi
+    temporary=$(mktemp "$CUSTOM_PROMPT_DIR/.prompt-restore.XXXXXXXXXXXX") || {
+        exec {lock_fd}>&-; report_prompt_error "Could not create temporary hidden prompt list."; return 1;
+    }
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == "$id" ]]; then
+            ((matches += 1))
+            continue
+        fi
+        if ! printf '%s\n' "$line" >> "$temporary"; then
+            rm -f -- "$temporary"; exec {lock_fd}>&-
+            report_prompt_error "Could not preserve hidden built-in prompts."
+            return 1
+        fi
+    done < "$BUILTIN_HIDDEN_DB"
+    if ((matches != 1)); then
+        rm -f -- "$temporary"; exec {lock_fd}>&-
+        report_prompt_error "The built-in prompt is missing or has duplicate hidden records."
+        return 1
+    fi
+    if [[ -s "$temporary" ]]; then
+        if mv -f -- "$temporary" "$BUILTIN_HIDDEN_DB"; then
+            exec {lock_fd}>&-
+            return 0
+        fi
+    else
+        if rm -f -- "$BUILTIN_HIDDEN_DB" "$temporary"; then
+            exec {lock_fd}>&-
+            return 0
+        fi
+    fi
+    rm -f -- "$temporary"
+    exec {lock_fd}>&-
+    report_prompt_error "Could not restore built-in prompt."
+    return 1
 }
 
 apply_builtin_prompt_override() {
@@ -1372,26 +1538,69 @@ save_prompt_edit() {
 
 list_prompt_categories() {
     load_builtin_prompt_overrides || return 1
-    PROMPT_CATEGORIES=("$AGENTS_PROMPTS_ACTION" "$FILEPATH_PROMPTS_ACTION" "$STATE_PROMPTS_ACTION" "$AGENT_REPORT_PROMPTS_ACTION" "$TASK_PLAN_PROMPTS_ACTION" "$MARKDOWN_PROMPTS_ACTION" "$CPP_PROMPTS_ACTION" "$CFD_PROMPTS_ACTION" "$FILE_OPERATIONS_PROMPTS_ACTION" "$THEORY_GUIDE_PROMPTS_ACTION")
-    local category existing found
+    load_builtin_prompt_hidden || return 1
+    PROMPT_CATEGORIES=()
+    local category existing found prompt_id
+    local -a standard_categories=("$AGENTS_PROMPTS_ACTION" "$FILEPATH_PROMPTS_ACTION" \
+        "$STATE_PROMPTS_ACTION" "$AGENT_REPORT_PROMPTS_ACTION" "$TASK_PLAN_PROMPTS_ACTION" \
+        "$MARKDOWN_PROMPTS_ACTION" "$CPP_PROMPTS_ACTION" "$CFD_PROMPTS_ACTION" \
+        "$FILE_OPERATIONS_PROMPTS_ACTION" "$THEORY_GUIDE_PROMPTS_ACTION")
+    local -a active_builtin_categories=()
+    while IFS= read -r prompt_id; do
+        builtin_prompt_is_hidden "$prompt_id" && continue
+        builtin_prompt_definition "$prompt_id" || continue
+        apply_builtin_prompt_override "$prompt_id" || continue
+        category="$PROMPT_DEF_CATEGORY"
+        found=0
+        for existing in "${active_builtin_categories[@]}"; do [[ "$category" == "$existing" ]] && found=1 && break; done
+        ((found)) || active_builtin_categories+=("$category")
+    done < <(builtin_prompt_ids)
+
+    for category in "${standard_categories[@]}"; do
+        for existing in "${active_builtin_categories[@]}"; do
+            if [[ "$category" == "$existing" ]]; then
+                PROMPT_CATEGORIES+=("$category")
+                break
+            fi
+        done
+    done
     for category in "${CUSTOM_CATEGORIES[@]}"; do
         found=0
         for existing in "${PROMPT_CATEGORIES[@]}"; do [[ "$category" == "$existing" ]] && found=1 && break; done
         ((found)) || PROMPT_CATEGORIES+=("$category")
     done
-    for category in "${BUILTIN_OVERRIDE_CATEGORIES[@]}"; do
-        [[ -n "$category" ]] || continue
+    for category in "${active_builtin_categories[@]}"; do
         found=0
         for existing in "${PROMPT_CATEGORIES[@]}"; do [[ "$category" == "$existing" ]] && found=1 && break; done
         ((found)) || PROMPT_CATEGORIES+=("$category")
     done
 }
 
+restore_hidden_prompt_menu() {
+    local id selected effective_name effective_category
+    local -a hidden_ids=() entries=()
+    load_builtin_prompt_hidden || return 1
+    ((${#BUILTIN_HIDDEN_IDS[@]})) || return 0
+    for id in "${BUILTIN_HIDDEN_IDS[@]}"; do
+        builtin_prompt_definition "$id" || continue
+        apply_builtin_prompt_override "$id" || continue
+        effective_name="$PROMPT_DEF_NAME"
+        effective_category="$PROMPT_DEF_CATEGORY"
+        entries+=("$effective_name — $effective_category")
+        hidden_ids+=("$id")
+    done
+    ((${#entries[@]})) || return 0
+    selected=$(printf '%s\n' "${entries[@]}" | rofi -dmenu -i -no-custom -format i \
+        -p "Restore hidden prompt:" -matching fuzzy) || return 0
+    [[ "$selected" =~ ^[0-9]+$ ]] && ((selected < ${#entries[@]})) || return 0
+    restore_builtin_prompt "${hidden_ids[selected]}"
+}
+
 add_custom_prompt() {
     local name body category placement existing category_label has_targets=No has_references=No target_source=- reference_source=-
     local encoded_category encoded_name encoded_body temporary identifier lock_fd
     load_custom_prompts || return 1
-    list_prompt_categories
+    list_prompt_categories || return 1
     placement=$(printf '%s\n' "Existing Category" "New Category" | rofi -dmenu -i -no-custom -p "Category Placement:" -matching normal) || return 0
     case "$placement" in
         "Existing Category")
@@ -1528,7 +1737,10 @@ run_saved_prompt() {
     local selected_id="$1" id category64 name64 targets target_source references reference_source body64 body index selected=-1
     load_custom_prompts || return 0
     for index in "${!CUSTOM_IDS[@]}"; do [[ "${CUSTOM_IDS[index]}" == "$selected_id" ]] && selected="$index" && break; done
-    ((selected >= 0)) || return 0
+    if ((selected < 0)); then
+        report_prompt_error "The custom prompt no longer exists."
+        return 0
+    fi
     IFS=$'\t' read -r id category64 name64 targets target_source references reference_source body64 <<< "${CUSTOM_RECORDS[selected]}"
     body=$(decode_prompt_body "$body64" && printf '\034') || { report_prompt_error "Invalid custom prompt body."; return 0; }
     body="${body%$'\034'}"
@@ -1539,9 +1751,13 @@ run_saved_prompt() {
 run_builtin_prompt_override() {
     local selected_id="$1"
     load_builtin_prompt_overrides || return 0
+    load_builtin_prompt_hidden || return 0
+    if builtin_prompt_is_hidden "$selected_id"; then
+        report_prompt_error "The built-in prompt is hidden and cannot be run."
+        return 0
+    fi
     builtin_prompt_definition "$selected_id" || return 0
     apply_builtin_prompt_override "$selected_id" || return 0
-    [[ "$PROMPT_DEF_OVERRIDDEN" == Yes ]] || return 0
     run_prompt_with_settings "$PROMPT_DEF_CATEGORY" "$PROMPT_DEF_NAME" \
         "$PROMPT_DEF_TARGETS" "$PROMPT_DEF_TARGET_SOURCE" \
         "$PROMPT_DEF_REFERENCES" "$PROMPT_DEF_REFERENCE_SOURCE" "$PROMPT_DEF_BODY"
@@ -1559,10 +1775,12 @@ show_prompt_submenu() {
         action_rows=""; edit_records=""
         load_custom_prompts || return 1
         load_builtin_prompt_overrides || return 1
+        load_builtin_prompt_hidden || return 1
         list_prompt_categories || return 1
 
         for prompt_id in "${default_entries[@]}"; do
             prompt_id=$(builtin_prompt_id_for_action "$PROMPT_CATEGORY" "$prompt_id") || continue
+            builtin_prompt_is_hidden "$prompt_id" && continue
             builtin_prompt_definition "$prompt_id" || continue
             apply_builtin_prompt_override "$prompt_id" || continue
             [[ "$PROMPT_DEF_CATEGORY" == "$PROMPT_CATEGORY" ]] || continue
@@ -1574,6 +1792,7 @@ show_prompt_submenu() {
         while IFS= read -r prompt_id; do
             [[ -n "$prompt_id" ]] || continue
             [[ " ${selected_builtin_ids[*]} " == *" $prompt_id "* ]] && continue
+            builtin_prompt_is_hidden "$prompt_id" && continue
             builtin_prompt_definition "$prompt_id" || continue
             apply_builtin_prompt_override "$prompt_id" || continue
             [[ "$PROMPT_DEF_OVERRIDDEN" == Yes && "$PROMPT_DEF_CATEGORY" == "$PROMPT_CATEGORY" ]] || continue
@@ -1587,6 +1806,11 @@ show_prompt_submenu() {
             menu_entries+=("${CUSTOM_NAMES[index]}"); menu_kinds+=(custom); menu_ids+=("${CUSTOM_IDS[index]}")
             menu_actions+=(""); menu_overridden+=(No)
         done
+
+        if ((${#menu_entries[@]} == 0)); then
+            printf '\034CATEGORY_CHANGED\n'
+            return 0
+        fi
 
         for ((index = 0; index < ${#menu_entries[@]}; index++)); do
             action_rows+="${action_rows:+,}$index"
@@ -1637,6 +1861,22 @@ show_prompt_submenu() {
                     return 0
                 fi
             fi
+            continue
+        fi
+
+        if [[ "$selected" == $'\034DELETE\034'* ]]; then
+            local delete_payload delete_kind delete_id delete_extra
+            delete_payload="${selected#$'\034DELETE\034'}"
+            IFS=$'\t' read -r delete_kind delete_id delete_extra <<< "$delete_payload"
+            if [[ -n "$delete_extra" || -z "$delete_id" ]]; then
+                report_prompt_error "Invalid prompt deletion request."
+                continue
+            fi
+            delete_prompt_record "$delete_kind" "$delete_id" || true
+            continue
+        fi
+
+        if [[ "$selected" == $'\034REFRESH\034' ]]; then
             continue
         fi
 
@@ -1913,12 +2153,17 @@ PROMPT
 show_main_project_prompts_menu() {
     local chosen_action
     local file_path
+    local -a menu_options=()
 
     while true; do
         load_custom_prompts || return 0
-        list_prompt_categories
+        list_prompt_categories || return 0
+        menu_options=("${PROMPT_CATEGORIES[@]}" "Add Prompt")
+        if ((${#BUILTIN_HIDDEN_IDS[@]})); then
+            menu_options+=("$RESTORE_HIDDEN_PROMPTS_ACTION")
+        fi
         chosen_action=$(
-            printf '%s\n' "${PROMPT_CATEGORIES[@]}" "Add Prompt" |
+            printf '%s\n' "${menu_options[@]}" |
                 rofi -dmenu -i -no-custom -p "Prompts:" -matching fuzzy
         ) || return 0
         [[ -n "$chosen_action" ]] || return 0
@@ -1926,6 +2171,10 @@ show_main_project_prompts_menu() {
         if [[ "$chosen_action" == "Add Prompt" ]]; then
             add_custom_prompt
             [[ "$?" -eq 2 ]] && return 0
+            continue
+        fi
+        if [[ "$chosen_action" == "$RESTORE_HIDDEN_PROMPTS_ACTION" ]]; then
+            restore_hidden_prompt_menu || return 0
             continue
         fi
         if [[ "$chosen_action" == "$AGENTS_PROMPTS_ACTION" ]]; then

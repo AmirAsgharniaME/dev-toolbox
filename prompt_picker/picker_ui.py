@@ -177,6 +177,23 @@ def decode_prompt_edit_record(record):
         return None
 
 
+def prompt_delete_confirmation(record):
+    """Return the named confirmation text and button for a prompt row."""
+    if record['kind'] == 'custom':
+        return (f'Delete custom prompt “{record["name"]}” permanently?', 'Delete')
+    return (f'Hide built-in prompt “{record["name"]}”? Its base definition and any saved '
+            'edit will be kept. Restore it from Prompts → Restore Hidden Prompts.', 'Hide')
+
+
+def delete_prompt_action_payload(record, response, affirmative_response):
+    """Create a stable-ID delete action only after explicit confirmation."""
+    if response != affirmative_response:
+        return None
+    if record.get('kind') not in ('custom', 'builtin') or not record.get('id'):
+        return None
+    return '\x1cDELETE\x1c' + record['kind'] + '\t' + record['id']
+
+
 def run_window(script):
     import gi
     gi.require_version('Gtk', '3.0')
@@ -594,12 +611,46 @@ def run_window(script):
             if action == 'Edit' and record:
                 self.edit_prompt_dialog(record)
                 return
+            if action == 'Delete':
+                if record and record.get('kind') in ('custom', 'builtin') and record.get('id'):
+                    self.delete_prompt_dialog(record)
+                    return
+                dialog = Gtk.MessageDialog(
+                    transient_for=self, flags=Gtk.DialogFlags.MODAL,
+                    message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK,
+                    text='This prompt row is out of date. The prompt menu will refresh.')
+                dialog.run()
+                dialog.destroy()
+                self.reply_prompt_menu_action('\x1cREFRESH\x1c')
+                return
             dialog = Gtk.MessageDialog(
                 transient_for=self, flags=Gtk.DialogFlags.MODAL,
                 message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK,
                 text=f'{action} clicked for: {name}')
             dialog.run()
             dialog.destroy()
+
+        def delete_prompt_dialog(self, record):
+            title, button_label = prompt_delete_confirmation(record)
+            dialog = Gtk.MessageDialog(
+                transient_for=self, flags=Gtk.DialogFlags.MODAL,
+                message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE,
+                text=title)
+            dialog.add_button('Cancel', Gtk.ResponseType.CANCEL)
+            dialog.add_button(button_label, Gtk.ResponseType.YES)
+            dialog.set_default_response(Gtk.ResponseType.CANCEL)
+            response = dialog.run()
+            dialog.destroy()
+            payload = delete_prompt_action_payload(record, response, Gtk.ResponseType.YES)
+            if payload is not None:
+                self.reply_prompt_menu_action(payload)
+
+        def reply_prompt_menu_action(self, value):
+            if not self.pending:
+                return
+            self.repeat_rewind = 1
+            conn, self.pending = self.pending, None
+            self.reply(conn, value)
 
         def edit_prompt_dialog(self, record):
             dialog = Gtk.Dialog(title=f"Edit Prompt: {record['name']}",

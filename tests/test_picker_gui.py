@@ -1,4 +1,5 @@
 """Opt-in X11 tests. These focus and send keys to a real desktop window."""
+import base64
 import os
 from pathlib import Path
 import shutil
@@ -39,7 +40,8 @@ class PickerGuiTests(unittest.TestCase):
         self.log_path = self.root / 'log'
         self.log = self.log_path.open('w+')
         env = os.environ.copy()
-        env.update(PATH=str(bindir) + ':' + env['PATH'], TEST_PARENT=str(os.getpid()), PICKER_DEBUG='1')
+        env.update(PATH=str(bindir) + ':' + env['PATH'], TEST_PARENT=str(os.getpid()),
+                   PICKER_DEBUG='1', XDG_CONFIG_HOME=str(self.root / 'config'))
         self.app = subprocess.Popen(['bash', str(ROOT / 'prompt_picker/prompt_picker.sh')],
                                     cwd=self.root, env=env, stdout=subprocess.PIPE,
                                     stderr=self.log, text=True)
@@ -185,6 +187,72 @@ class PickerGuiTests(unittest.TestCase):
         if not shutil.which('wmctrl'):
             self.skipTest('wmctrl is unavailable')
         subprocess.run(['wmctrl', '-ic', hex(int(self.win))], check=True)
+        output, _ = self.app.communicate(timeout=5)
+        self.assertEqual(output, '')
+
+    def test_delete_button_confirms_named_prompt_and_cancel_preserves_it(self):
+        store = self.root / 'config' / 'prompt-picker'
+        store.mkdir(parents=True)
+        encode = lambda value: base64.b64encode(value.encode()).decode()
+        first = '\t'.join(('gui-delete-1', encode('GUI Delete Category'),
+                           encode('GUI Named Prompt'), 'No', '-', 'No', '-',
+                           encode('first body')))
+        second = '\t'.join(('gui-delete-2', encode('GUI Delete Category'),
+                            encode('GUI Sibling Prompt'), 'No', '-', 'No', '-',
+                            encode('second body')))
+        database = store / 'custom-prompts.tsv'
+        original = first + '\n' + second + '\n'
+        database.write_text(original)
+
+        self.type_text('alpha')
+        self.keys('Return')
+        self.wait_menu('MENU 1 Select File or Action:', 1)
+        self.type_text('2. Prompts')
+        self.keys('Return')
+        self.wait_menu('MENU 2 Prompts:', 1)
+        self.type_text('GUI Delete Category')
+        self.keys('Return')
+        self.wait_menu('MENU 3 GUI Delete Category:', 1)
+        self.keys('Down')  # Select the sibling, then delete the first row by its own control.
+
+        def click_delete():
+            # The root multi-select stage expands the window to 900 px. Shrink
+            # it to fit smaller X11 desktops before clicking the final column.
+            self.xdo('windowsize', self.win, '760', '500')
+            self.xdo('windowmove', self.win, '100', '100')
+            self.xdo('windowactivate', '--sync', self.win)
+            time.sleep(.3)
+            geometry = self.xdo('getwindowgeometry', '--shell', self.win).stdout
+            values = dict(line.split('=', 1) for line in geometry.splitlines() if '=' in line)
+            # The tree view is inset by 12 px, and the Delete cell is the final
+            # 60 px column. The first row is just below the 72 px header area.
+            self.xdo('mousemove', '--window', self.win,
+                     str(int(values['WIDTH']) - 42), '110')
+            self.xdo('click', '1')
+            for _ in range(40):
+                windows = self.xdo('search', '--onlyvisible', '--pid', str(self.app.pid))
+                window_ids = [value for value in windows.stdout.splitlines()
+                              if value and value != self.win]
+                if window_ids:
+                    return window_ids[-1]
+                time.sleep(.05)
+            pointer = self.xdo('getmouselocation', '--shell').stdout
+            self.fail('delete confirmation did not open: ' + self.log_path.read_text() +
+                      f'geometry={geometry}; pointer={pointer}')
+
+        dialog = click_delete()
+        self.xdo('windowactivate', '--sync', dialog)
+        self.keys('Escape')
+        self.assertEqual(database.read_text(), original)
+
+        dialog = click_delete()
+        self.xdo('windowactivate', '--sync', dialog)
+        self.keys('Tab', 'Return')
+        self.wait_menu('MENU 3 GUI Delete Category:', 2)
+        self.assertEqual(database.read_text(), second + '\n')
+        self.assertIn("MENU 3 GUI Delete Category: ['GUI Sibling Prompt']",
+                      self.log_path.read_text())
+        self.keys('Escape')
         output, _ = self.app.communicate(timeout=5)
         self.assertEqual(output, '')
 

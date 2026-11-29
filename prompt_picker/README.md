@@ -1,6 +1,6 @@
 # Prompt Picker
 
-`prompt_picker.sh` is a Bash utility with a GTK 3 window that builds AI prompts from a project's file list, copies the result to the clipboard, and can paste it into the window that was active when the script started. It provides project maintenance and Git prompt menus, locally saved custom prompts, and per-user overrides for built-in prompts.
+`prompt_picker.sh` is a Bash utility with a GTK 3 window that builds AI prompts from a project's file list, copies the result to the clipboard, and can paste it into the window that was active when the script started. Its **Prompts** menu contains project-maintenance and Git prompts, along with locally saved custom prompts and per-user overrides for built-in prompts.
 
 ## Requirements
 
@@ -29,7 +29,7 @@ You can also run it with `bash prompt_picker.sh`. A desktop shortcut can launch 
 
 The picker checks its launch directory, the working directory of the active X11 window's process and every accessible descendant, and the directory containing the script. GNOME Terminal normally uses a shared server, so this can include projects from multiple open terminal sessions. It cannot determine which of those sessions is focused, and sessions outside the active window's process tree may not be discovered. Process working directories must be accessible and contain the inventory directly; parent directories are not searched.
 
-In each directory, `FILEPATH.md` takes precedence over the legacy names `file_path.md`, `file_path`, and `file_path.txt`. Resolved paths are deduplicated. When multiple inventories are found, the picker shows the parent directory name and full inventory path; select one to use throughout that invocation. One inventory is selected automatically. Canceling the selection exits without generating a prompt. When none is found, the existing no-file menu offers Git and project prompts.
+In each directory, `FILEPATH.md` takes precedence over the legacy names `file_path.md`, `file_path`, and `file_path.txt`. Resolved paths are deduplicated. When multiple inventories are found, the picker shows the parent directory name and full inventory path; select one to use throughout that invocation. One inventory is selected automatically. Canceling the selection exits without generating a prompt. When none is found, the no-file menu offers **Prompts**, which contains the Git and project prompts.
 
 The file list uses pipe separated records:
 
@@ -46,7 +46,7 @@ SH | Prompt Picker | prompt_picker/prompt_picker.sh
 
 Blank lines and lines beginning with `#`, `-`, or `=` are ignored. Entries with three non-empty fields become selectable files. A line with just one field is treated as a raw menu entry. Paths are used in the generated prompt as written; keep them accurate relative to the project.
 
-Choose **Prompts → FILEPATH.md → Create/Update** to copy a prompt for creating or updating the selected project's root `FILEPATH.md` inventory. If no inventory is found, the picker still offers **Git Prompts** and **Prompts**, including this inventory prompt.
+Choose **Prompts → 3. FILEPATH.md → Create/Update** to copy a prompt for creating or updating the selected project's root `FILEPATH.md` inventory. If no inventory is found, the picker still offers **Prompts**, including this inventory prompt and the Git category.
 
 ## Using the picker
 
@@ -56,17 +56,18 @@ Use Up and Down to change the highlighted item and type to filter. In a multi-fi
 
 The selected-files panel sits beside the file list, updates immediately when a row is toggled, and remains scoped to the current group. Each multi-file stage opens with the file list focused and its first visible row highlighted. Enter toggles only when the file list has focus; Enter in the filter field does nothing to the selection. On the last visible (including filtered) file row, press the keyboard Right Arrow to focus the visible **Done** control, then press Enter to commit; Right on another row does not advance. Left from Done returns to the file list without changing selections. Use Tab or Shift+Tab to reach **Done** as an alternative. Ctrl+Enter also commits when the file list has focus; it does not commit while editing the filter.
 
-The initial **Select File or Action** menu keeps **Git Prompts** and **Prompts** alongside the root inventory. Inventory rows use the shared multi-file controls: toggle rows to show checkmarks and update the selected-files panel, then move to the last visible row, press Right to focus **Done**, and press Enter to commit. The **Prompt action** menu then offers the generated description for confirmation and generation. Git and Prompts remain single-choice actions in that menu. Each inventory entry includes its label and path; raw entries are included as written. Descriptions are joined by `And`, for example: ``Selected files: Prompt Picker file in the path: `prompt_picker/prompt_picker.sh`.`` Actions inside Prompts generate prompts for selected files. Its built-in categories are:
+After project-root selection, the **Select File or Action** menu offers **Prompts** alongside the root inventory; there is no separate **Git Prompts** entry. Inventory rows use the shared multi-file controls: toggle rows to show checkmarks and update the selected-files panel, then move to the last visible row, press Right to focus **Done**, and press Enter to commit. The **Prompt action** menu then offers the generated description for confirmation and generation. **Prompts** is the single-choice action in the root menu. Each inventory entry includes its label and path; raw entries are included as written. Descriptions are joined by `And`, for example: ``Selected files: Prompt Picker file in the path: `prompt_picker/prompt_picker.sh`.`` Actions inside Prompts generate prompts for selected files. Its built-in categories appear in this order:
 
-- **AGENTS.md** opens a submenu with **Update**.
-- **FILEPATH.md** opens a submenu with **Create/Update**.
-- **STATE.md** opens a submenu with **Create** and **Update**.
-- **AGENT_REPORT.md** opens a **Create** action; **TASK_PLAN.md** opens **Create** and **Execute Next Phase**.
-- **Markdown** contains **Fix** and **Scientific Edit**.
-- **C++** contains compiler fixes, refactoring, rewriting, and the class and function performance pipelines.
-- **CFD** contains logic/implementation fixes and the project performance pipeline.
-- **File Operations** contains **Sync**, **Backup File**, and **Restore Files**.
-- **Theory Guide Sections** contains **Create** and **Update**.
+- **1. Git** contains **Commit Changes (CFD)**, **Commit Changes**, **Push Commits**, **Remove**, **Rename**, **Move**, **Create New Branch**, **Switch Branch**, **Delete Current Branch**, and **Delete Branch**.
+- **2. AGENTS.md** opens a submenu with **Update**.
+- **3. FILEPATH.md** opens a submenu with **Create/Update**.
+- **4. STATE.md** opens a submenu with **Create** and **Update**.
+- **5. AGENT_REPORT.md** opens a **Create** action; **6. TASK_PLAN.md** opens **Create** and **Execute Next Phase**.
+- **7. Markdown** contains **Fix** and **Scientific Edit**.
+- **8. C++** contains compiler fixes, refactoring, rewriting, and the class and function performance pipelines.
+- **9. CFD** contains logic/implementation fixes and the project performance pipeline.
+- **10. File Operations** contains **Sync**, **Backup File**, and **Restore Files**.
+- **11. Theory Guide Sections** contains **Create** and **Update**.
 
 The C++ and CFD actions are reusable prompt templates for the selected target project. `dev-toolbox` itself contains no C++20 CFD library, CMake configuration, or C++ source, header, or example tree; select files from a separate project when using those prompts.
 
@@ -90,7 +91,7 @@ The **Fix**, **Scientific Edit**, **Fix Compiler / Syntax Issues**, **Fix Logic 
 The **Markdown → Fix** prompt applies the formatting rules in `Markdown_Rules.md` to the selected targets. **Markdown → Scientific Edit** directs technical and scientific writing edits under those rules, requests backups before editing, and flags unsupported claims and inconsistencies while preserving math and document structure. Both prompts distinguish complete files from selected guide ranges.
 **File Operations → Backup File** requests an exact `.bak` copy beside each selected complete file, overwriting an existing backup with that name. Selected guide ranges also request a backup of the whole `Theory_Guide.md`. **File Operations → Restore Files** requests a complete restore for each selected file and a range-only restore from `Theory_Guide.md.bak` for selected guide sections. If the guide is also selected as a complete file, its complete restore covers those sections. Both actions leave backups or targets unchanged as appropriate and request confirmation.
 
-The Git menu can create commit, push, branch, and file operation prompts. It generates prompt text; it does not execute Git commands itself. File remove, rename, and move actions collect paths and generate a prompt for an AI assistant.
+The **Prompts → 1. Git** category creates commit, push, branch, and file-operation prompts. It generates prompt text; it does not execute Git commands itself. File remove, rename, and move actions collect paths and generate a prompt for an AI assistant.
 
 ## Persistent prompt editing
 

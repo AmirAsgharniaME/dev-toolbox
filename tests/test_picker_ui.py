@@ -65,6 +65,11 @@ class PromptDeleteFlowTests(unittest.TestCase):
             root = Path(directory)
             tool_dir = root / 'tool'
             tool_dir.mkdir()
+            bindir = root / 'bin'
+            bindir.mkdir()
+            clipboard = bindir / 'xclip'
+            clipboard.write_text('#!/bin/sh\ncat >/dev/null\n')
+            clipboard.chmod(0o755)
             script_copy = tool_dir / 'prompt_picker.sh'
             script_copy.write_text(self.script.read_text())
             (tool_dir / 'picker_ui.py').write_text(self.ui_script.read_text())
@@ -105,7 +110,8 @@ class PromptDeleteFlowTests(unittest.TestCase):
             environment = os.environ.copy()
             environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='',
                                PICKER_SOCKET=socket_path, PICKER_GENERATION='delete-test',
-                               XDG_CONFIG_HOME=str(config_home))
+                               XDG_CONFIG_HOME=str(config_home),
+                               PATH=str(bindir) + ':' + environment['PATH'])
             try:
                 process = subprocess.run(['bash', str(script_copy)], cwd=root,
                                          env=environment, capture_output=True, text=True,
@@ -121,6 +127,129 @@ class PromptDeleteFlowTests(unittest.TestCase):
     def make_no_list_config(self):
         return tempfile.TemporaryDirectory(prefix='picker-delete-config-')
 
+    def test_git_is_first_prompt_category_and_generates_original_commit_prompt(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                self.assertEqual(request_data['items'], ['1. Prompts'])
+                return '1. Prompts'
+            if title == 'Prompts:':
+                self.assertEqual(request_data['items'][:11], [
+                    '1. Git', '2. AGENTS.md', '3. FILEPATH.md', '4. STATE.md',
+                    '5. AGENT_REPORT.md', '6. TASK_PLAN.md', '7. Markdown',
+                    '8. C++', '9. CFD', '10. File Operations',
+                    '11. Theory Guide Sections',
+                ])
+                return '1. Git'
+            if title == '1. Git:':
+                self.assertEqual(request_data['items'], [
+                    '1. Commit Changes (CFD)', '2. Commit Changes', '3. Push Commits',
+                    '4. Remove', '5. Rename', '6. Move', '7. Create New Branch',
+                    '8. Switch Branch', '9. Delete Current Branch', '10. Delete Branch',
+                ])
+                self.assertIn('-prompt-actions', request_data['arguments'])
+                self.assertIn('-prompt-edit-records', request_data['arguments'])
+                return '1'
+            if title == 'Prompt action:':
+                return 'Generate prompt'
+            return None
+
+        requests, process = self.run_picker(config.name, choose)
+        self.assertIn('Please inspect the current `git status` and `git diff`', process.stdout)
+        self.assertFalse(any(self.menu_title(item) == 'Git Prompts:' for item in requests))
+
+    def test_git_branch_action_keeps_its_interactive_generation(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                return '1. Prompts'
+            if title == 'Prompts:':
+                return '1. Git'
+            if title == '1. Git:':
+                return '6'
+            if title == 'New branch name:':
+                return 'feature/menu-migration'
+            if title == 'Prompt action:':
+                return 'Generate prompt'
+            return None
+
+        _requests, process = self.run_picker(config.name, choose)
+        self.assertIn('git branch feature/menu-migration', process.stdout)
+        self.assertIn('Keep the currently checked-out branch active.', process.stdout)
+
+    def test_filepath_category_follows_agents_and_keeps_its_action(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        opened_filepath = False
+
+        def choose(request_data, _index):
+            nonlocal opened_filepath
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                return '1. Prompts'
+            if title == 'Prompts:':
+                self.assertEqual(request_data['items'][1:3], ['2. AGENTS.md', '3. FILEPATH.md'])
+                if opened_filepath:
+                    return None
+                opened_filepath = True
+                return '3. FILEPATH.md'
+            if title == 'FILEPATH.md:':
+                self.assertEqual(request_data['items'], ['Create/Update'])
+                return None
+            return None
+
+        requests, _process = self.run_picker(config.name, choose)
+        self.assertIn('FILEPATH.md:', [self.menu_title(item) for item in requests])
+
+    def test_old_builtin_category_override_and_custom_category_remain_distinct(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        store = Path(config.name) / 'prompt-picker'
+        store.mkdir()
+        overrides = store / 'builtin-overrides.tsv'
+        legacy_override = self.builtin_override(
+            'agents.update', '1. AGENTS.md', 'Edited AGENTS', 'edited AGENTS body')
+        overrides.write_text(legacy_override + '\n')
+        custom_db = store / 'custom-prompts.tsv'
+        legacy_custom = self.custom_record(
+            'custom-legacy-category', '2. AGENTS.md', 'Legacy Category Prompt', 'custom body')
+        custom_db.write_text(legacy_custom + '\n')
+
+        state = {'opened_agents': False, 'opened_custom': False}
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            items = request_data['items']
+            if title == 'No file list found:':
+                return '1. Prompts'
+            if title == 'Prompts:':
+                self.assertIn('2. AGENTS.md', items)
+                self.assertIn('Custom — 2. AGENTS.md', items)
+                if not state['opened_agents']:
+                    state['opened_agents'] = True
+                    return '2. AGENTS.md'
+                if not state['opened_custom']:
+                    state['opened_custom'] = True
+                    return 'Custom — 2. AGENTS.md'
+                return None
+            if title == 'AGENTS.md:':
+                self.assertIn('Edited AGENTS', items)
+                return None
+            if title == 'Custom — 2. AGENTS.md:':
+                self.assertEqual(items, ['Legacy Category Prompt'])
+                return None
+            return None
+
+        _requests, _process = self.run_picker(config.name, choose)
+        self.assertEqual(overrides.read_text(), legacy_override + '\n')
+        self.assertEqual(custom_db.read_text(), legacy_custom + '\n')
+
     def test_custom_cancel_keeps_storage_unchanged(self):
         config = self.make_no_list_config()
         self.addCleanup(config.cleanup)
@@ -133,7 +262,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
         def choose(request_data, _index):
             title = self.menu_title(request_data)
             if title == 'No file list found:':
-                return '2. Prompts'
+                return '1. Prompts'
             if title == 'Prompts:' and not state['opened']:
                 state['opened'] = True
                 return 'Test Category'
@@ -161,7 +290,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
         def choose(request_data, _index):
             title = self.menu_title(request_data)
             if title == 'No file list found:':
-                return '2. Prompts'
+                return '1. Prompts'
             if title == 'Prompts:' and not state['opened']:
                 state['opened'] = True
                 return 'Test Category'
@@ -193,7 +322,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
         def choose(request_data, _index):
             title = self.menu_title(request_data)
             if title == 'No file list found:':
-                return '2. Prompts'
+                return '1. Prompts'
             if title == 'Prompts:' and not state['opened']:
                 state['opened'] = True
                 return 'Test Category'
@@ -223,7 +352,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
         def choose(request_data, _index):
             title = self.menu_title(request_data)
             if title == 'No file list found:':
-                return '2. Prompts'
+                return '1. Prompts'
             if title == 'Prompts:' and not state['opened']:
                 state['opened'] = True
                 return 'Test Category'
@@ -250,7 +379,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
         def choose(request_data, _index):
             title = self.menu_title(request_data)
             if title == 'No file list found:':
-                return '2. Prompts'
+                return '1. Prompts'
             if title == 'Prompts:' and 'One-off Category' in request_data['items']:
                 return 'One-off Category'
             if title == 'One-off Category:':
@@ -277,7 +406,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
         def choose(request_data, _index):
             title = self.menu_title(request_data)
             if title == 'No file list found:':
-                return '2. Prompts'
+                return '1. Prompts'
             if title == 'Prompts:' and 'Edited Category' in request_data['items']:
                 return 'Edited Category'
             if title == 'Edited Category:':
@@ -310,7 +439,7 @@ class PromptDeleteFlowTests(unittest.TestCase):
             title = self.menu_title(request_data)
             items = request_data['items']
             if title == 'No file list found:':
-                return '2. Prompts'
+                return '1. Prompts'
             if title == 'Prompts:' and 'Edited Category' in items:
                 state['category_choices'] += 1
                 return 'Edited Category' if state['category_choices'] <= 2 else None
@@ -552,7 +681,7 @@ class PickerHistoryTests(unittest.TestCase):
 
 
 class TheoryTargetFlowTests(unittest.TestCase):
-    def run_flow(self, with_index, target, with_guide=True, action='6. Markdown'):
+    def run_flow(self, with_index, target, with_guide=True, action='7. Markdown'):
         script = Path(__file__).resolve().parents[1] / 'prompt_picker' / 'prompt_picker.sh'
         with tempfile.TemporaryDirectory(prefix='picker-theory-flow-') as tmp:
             root = Path(tmp)
@@ -604,7 +733,7 @@ class TheoryTargetFlowTests(unittest.TestCase):
                         if title == 'Select project inventory:':
                             answer = '0'
                         elif title == 'Select File or Action:':
-                            answer = '2. Prompts'
+                            answer = '1. Prompts'
                         elif title == 'Select target type:':
                             if target == 'theory':
                                 answer = 'Theory Guide Sections' if not selected_sources else 'Done'
@@ -628,13 +757,20 @@ class TheoryTargetFlowTests(unittest.TestCase):
                                       '\n'.join(request['items']) if target == 'theory_then_file' else
                                       request['items'][0])
                         elif title == 'Prompts:':
-                            answer = '7. C++' if 'Compiler' in action else action
+                            if 'Compiler' in action:
+                                answer = '8. C++'
+                            elif 'AGENTS' in action:
+                                answer = '2. AGENTS.md'
+                            else:
+                                answer = action
                         elif title == 'Markdown:':
-                            answer = 'Fix'
+                            answer = '0'
                         elif title == 'C++:':
-                            answer = 'Fix Compiler / Syntax Issues' if 'Compiler' in action else action
+                            answer = '0' if 'Compiler' in action else '1'
                         elif title == 'STATE.md:':
-                            answer = action
+                            answer = '0'
+                        elif title == 'AGENTS.md:':
+                            answer = '0'
                         elif title == 'Select target file or Done:':
                             answer = ('CPP | Solver | solver.cpp\nMD | Notes | notes.md'
                                       if target in ('theory_then_file', 'file_then_theory', 'one_source') else
@@ -650,7 +786,8 @@ class TheoryTargetFlowTests(unittest.TestCase):
             thread.start()
             environment = os.environ.copy()
             environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=server_path,
-                               PICKER_GENERATION='theory-flow', PATH=str(bindir) + ':' + environment['PATH'])
+                               PICKER_GENERATION='theory-flow', XDG_CONFIG_HOME=str(root / 'config'),
+                               PATH=str(bindir) + ':' + environment['PATH'])
             try:
                 process = subprocess.run(['bash', str(tool / 'prompt_picker.sh')], cwd=project,
                                          env=environment, capture_output=True, text=True, timeout=10)
@@ -699,7 +836,7 @@ class TheoryTargetFlowTests(unittest.TestCase):
                 self.assertNotIn('Selected target section(s)', output)
 
     def test_other_file_prompt_offers_sections(self):
-        requests, output = self.run_flow(True, 'theory', action='10. Fix Compiler / Syntax Issues')
+        requests, output = self.run_flow(True, 'theory', action='11. Fix Compiler / Syntax Issues')
         self.assertTrue(any('Select target type:' in request['arguments'] for request in requests))
         self.assertIn('Section body.', output)
 
@@ -740,7 +877,7 @@ class TheoryTargetFlowTests(unittest.TestCase):
         self.assertEqual(output.count('solver.cpp'), 1)
 
     def test_untargeted_prompt_skips_target_choice(self):
-        requests, output = self.run_flow(True, 'file', action='1. Update AGENTS.md File')
+        requests, output = self.run_flow(True, 'file', action='Update AGENTS.md')
         self.assertFalse(any('Select target type:' in request['arguments'] for request in requests))
         self.assertNotIn('Selected target section(s)', output)
 
@@ -802,14 +939,34 @@ class PromptOutputTests(unittest.TestCase):
                         args = request['arguments']
                         title = args[args.index('-p') + 1] if '-p' in args else ''
                         if title == 'No file list found:':
-                            answer = '2. Prompts'
+                            answer = '1. Prompts'
                         elif title == 'Select File or Action:':
                             answer = ('\n'.join(root_files) if root_files is not None
-                                      else '2. Prompts')
+                                      else '1. Prompts')
                         elif title == 'Action for target:':
                             answer = action
                         elif title == 'Prompts:':
-                            answer = action
+                            if action == 'Create':
+                                answer = '4. STATE.md'
+                            elif 'Markdown' in action:
+                                answer = '7. Markdown'
+                            elif 'Backup File' in action:
+                                answer = '10. File Operations'
+                            else:
+                                answer = action
+                        elif title == 'STATE.md:':
+                            answer = '0'
+                        elif title == 'Markdown:':
+                            answer = '0'
+                        elif title == 'File Operations:':
+                            answer = '1'
+                        elif title == 'Select targets type:':
+                            answer = 'FILEPATH.md files' if group_number == 0 else 'Done'
+                        elif title == 'Prompt action:':
+                            answer = 'Generate prompt'
+                        elif title.startswith('Select targets file or Done:'):
+                            answer = '\n'.join(groups[group_number])
+                            group_number += 1
                         elif title.startswith('Select target file or Done:'):
                             answer = '\n'.join(groups[group_number])
                             group_number += 1
@@ -822,14 +979,15 @@ class PromptOutputTests(unittest.TestCase):
                             server_errors.append(f'Unexpected menu: {title}')
                             answer = ''
                         connection.sendall((json.dumps({'value': answer}) + '\n').encode())
-                        if title == 'Generate prompt:':
+                        if title in ('Generate prompt:', 'Prompt action:'):
                             return
 
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
             environment = os.environ.copy()
             environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=server_path,
-                               PICKER_GENERATION='output-test', PATH=str(bindir) + ':' + environment['PATH'])
+                               PICKER_GENERATION='output-test', XDG_CONFIG_HOME=str(root / 'config'),
+                               PATH=str(bindir) + ':' + environment['PATH'])
             process = None
             try:
                 process = subprocess.run(['bash', str(script_copy)], cwd=root, env=environment,
@@ -848,7 +1006,7 @@ class PromptOutputTests(unittest.TestCase):
                 self.assertIn('-multi-select', root_request['arguments'])
                 self.assertIn('-multi-start', root_request['arguments'])
                 self.assertEqual(root_request['arguments'][
-                    root_request['arguments'].index('-multi-start') + 1], '2')
+                    root_request['arguments'].index('-multi-start') + 1], '1')
             self.assertTrue(process.stdout.strip(), 'prompt output must be non-empty')
             if expected_error:
                 self.assertIn(expected_error, process.stderr)
@@ -858,7 +1016,7 @@ class PromptOutputTests(unittest.TestCase):
                 self.assertEqual(titles, ['Select File or Action:'])
             else:
                 self.assertEqual(seen[-1]['arguments'][seen[-1]['arguments'].index('-p') + 1],
-                                 'Generate prompt:')
+                                 'Prompt action:')
             return process.stdout
 
     def test_no_file_prompt_is_printed(self):
@@ -966,12 +1124,12 @@ class SyncFlowTests(unittest.TestCase):
                         requests.append(request)
                         title = self.menu_title(request)
                         if title == 'Select File or Action:':
-                            answer = '2. Prompts'
+                            answer = '1. Prompts'
                         elif title == 'Prompts:':
                             state['prompts'] += 1
-                            answer = '9. File Operations' if state['prompts'] == 1 else ''
+                            answer = '10. File Operations' if state['prompts'] == 1 else ''
                         elif title == 'File Operations:':
-                            answer = 'Sync'
+                            answer = '0'
                         elif title == 'Select Target Entity/Entities (To Be Updated)':
                             state['stage'] = 'target'
                             answer = target_choices[state['target_index']]
@@ -981,6 +1139,8 @@ class SyncFlowTests(unittest.TestCase):
                             answer = reference_choices[state['reference_index']]
                             state['reference_index'] += 1
                         elif title == 'Select target file or Done:':
+                            answer = choose(request['items'], target_files)
+                        elif title == 'Select targets file or Done:':
                             answer = choose(request['items'], target_files)
                         elif title == 'Select reference file or Done:':
                             answer = choose(request['items'], reference_files)
@@ -1001,7 +1161,8 @@ class SyncFlowTests(unittest.TestCase):
             thread.start()
             environment = os.environ.copy()
             environment.update(PICKER_WORKER='1', PICKER_ACTIVE_WIN='', PICKER_SOCKET=socket_path,
-                               PICKER_GENERATION='sync-test', PATH=str(bindir) + ':' + environment['PATH'])
+                               PICKER_GENERATION='sync-test', XDG_CONFIG_HOME=str(root / 'config'),
+                               PATH=str(bindir) + ':' + environment['PATH'])
             try:
                 process = subprocess.run(['bash', str(root / 'prompt_picker.sh')], cwd=root,
                                          env=environment, capture_output=True, text=True, timeout=10)

@@ -129,29 +129,48 @@ class PickerGuiTests(unittest.TestCase):
         output, _ = self.app.communicate(timeout=5)
         self.assertEqual(output, '')
 
+    def test_git_prompt_is_nested_under_prompts_and_generates(self):
+        self.keys('Left', 'Down', 'Up', 'Right')
+        self.wait_menu('MENU 1 Select File or Action:', 1)
+        self.type_text('1. Prompts')
+        self.keys('Return')
+        self.wait_menu('MENU 2 Prompts:', 1)
+        self.type_text('1. Git')
+        self.keys('Return')
+        self.wait_menu('MENU 3 1. Git:', 1)
+        self.type_text('2. Commit Changes')
+        self.keys('Return')
+        self.wait_menu('MENU 4 Prompt action:', 1)
+        self.keys('Return')
+        output, _ = self.app.communicate(timeout=8)
+        self.assertIn('Please inspect the current `git status` and `git diff`', output)
+
     def test_multi_file_done_is_keyboard_reachable_and_activatable(self):
         self.keys('Left', 'Down', 'Up', 'Right')
         self.wait_menu('MENU 1 Select File or Action:', 1)
-        self.type_text('Main Project Prompts')
+        self.type_text('1. Prompts')
         self.keys('Return')
-        self.wait_menu('MENU 2 Main Project Prompts:', 1)
-        self.type_text('Fix Markdown')
+        self.wait_menu('MENU 2 Prompts:', 1)
+        self.type_text('7. Markdown')
         self.keys('Return')
-        self.wait_menu('MENU 3 Select target file or Done:', 1)
+        self.wait_menu('MENU 3 Markdown:', 1)
+        self.type_text('Fix')
+        self.keys('Return')
+        self.wait_menu('MENU 4 Select target file or Done:', 1)
 
         # Select the last visible row, then use the physical Right Arrow to
         # reveal/focus Done. Right alone must not commit the group.
         self.keys('Down', 'Return', 'Right')
         self.assertIsNone(self.app.poll(), 'Right must not commit the group')
         self.keys('Return')
-        self.wait_menu('MENU 4 Generate prompt:', 1)
+        self.wait_menu('MENU 5 Prompt action:', 1)
         self.assertIsNone(self.app.poll(), 'group confirmation must not generate the prompt')
 
         # Back restores the selected row and puts keyboard focus on the list.
         self.keys('Left')
-        self.wait_menu('MENU 3 Select target file or Done:', 2)
+        self.wait_menu('MENU 4 Select target file or Done:', 2)
         self.keys('ctrl+Return')
-        self.wait_menu('MENU 4 Generate prompt:', 2)
+        self.wait_menu('MENU 5 Prompt action:', 2)
         self.keys('Return')
         output, _ = self.app.communicate(timeout=8)
         self.assertIn('alpha.py', output)
@@ -161,10 +180,12 @@ class PickerGuiTests(unittest.TestCase):
         self.keys('Left', 'Down', 'Up', 'Right')
         self.wait_menu('MENU 1 Select File or Action:', 1)
 
-        # The two action rows precede inventory rows. Toggle two files, then
+        # The Prompts action row precedes inventory rows. Toggle two files, then
         # highlight the last selected file so Right reveals and focuses Done.
-        self.keys('Down', 'Down', 'Return', 'Down', 'Return', 'Right')
+        self.keys('Down', 'Return', 'Down', 'Return', 'Right')
         self.assertIsNone(self.app.poll(), 'Right must not commit the root group')
+        self.keys('Return')
+        self.wait_menu('MENU 2 Prompt action:', 1)
         self.keys('Return')
         output, _ = self.app.communicate(timeout=8)
         self.assertIn('alpha.md', output)
@@ -174,14 +195,16 @@ class PickerGuiTests(unittest.TestCase):
     def test_root_inventory_single_file_done_finishes_without_another_menu(self):
         self.keys('Left', 'Down', 'Up', 'Right')
         self.wait_menu('MENU 1 Select File or Action:', 1)
-        self.keys('Down', 'Down', 'Return', 'Right')
+        self.keys('Down', 'Return', 'Right')
         self.assertIsNone(self.app.poll(), 'Right must reveal Done without committing')
+        self.keys('Return')
+        self.wait_menu('MENU 2 Prompt action:', 1)
         self.keys('Return')
         output, _ = self.app.communicate(timeout=8)
         self.assertIn('alpha.md', output)
         log = self.log_path.read_text()
         self.assertNotIn('Action for target:', log)
-        self.assertNotIn('MENU 2', log)
+        self.assertNotIn('MENU 3', log)
 
     def test_window_manager_close_cancels_without_output(self):
         if not shutil.which('wmctrl'):
@@ -207,7 +230,7 @@ class PickerGuiTests(unittest.TestCase):
         self.type_text('alpha')
         self.keys('Return')
         self.wait_menu('MENU 1 Select File or Action:', 1)
-        self.type_text('2. Prompts')
+        self.type_text('1. Prompts')
         self.keys('Return')
         self.wait_menu('MENU 2 Prompts:', 1)
         self.type_text('GUI Delete Category')

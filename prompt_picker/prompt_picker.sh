@@ -99,40 +99,50 @@ elif ((${#INVENTORIES[@]} > 1)); then
     FILE_PATH="${INVENTORIES[INVENTORY_INDEX]}"
 fi
 
-AGENTS_PROMPTS_ACTION="1. AGENTS.md"
+GIT_PROMPTS_ACTION="1. Git"
+GIT_COMMIT_CFD_ACTION="1. Commit Changes (CFD)"
+GIT_COMMIT_ACTION="2. Commit Changes"
+GIT_PUSH_ACTION="3. Push Commits"
+GIT_REMOVE_ACTION="4. Remove"
+GIT_RENAME_ACTION="5. Rename"
+GIT_MOVE_ACTION="6. Move"
+GIT_CREATE_BRANCH_ACTION="7. Create New Branch"
+GIT_SWITCH_BRANCH_ACTION="8. Switch Branch"
+GIT_DELETE_CURRENT_BRANCH_ACTION="9. Delete Current Branch"
+GIT_DELETE_NAMED_BRANCH_ACTION="10. Delete Branch"
+AGENTS_PROMPTS_ACTION="2. AGENTS.md"
 AGENTS_ACTION="Update"
-FILEPATH_PROMPTS_ACTION="2. FILEPATH.md"
+FILEPATH_PROMPTS_ACTION="3. FILEPATH.md"
 LIST_ACTION="Create/Update"
-STATE_PROMPTS_ACTION="3. STATE.md"
+STATE_PROMPTS_ACTION="4. STATE.md"
 CREATE_STATE_ACTION="Create"
-AGENT_REPORT_PROMPTS_ACTION="4. AGENT_REPORT.md"
+AGENT_REPORT_PROMPTS_ACTION="5. AGENT_REPORT.md"
 CREATE_AGENT_REPORT_ACTION="Create"
-TASK_PLAN_PROMPTS_ACTION="5. TASK_PLAN.md"
+TASK_PLAN_PROMPTS_ACTION="6. TASK_PLAN.md"
 CREATE_TASK_PLAN_ACTION="Create"
 EXEC_TASK_ACTION="Execute Next Phase"
-MARKDOWN_PROMPTS_ACTION="6. Markdown"
+MARKDOWN_PROMPTS_ACTION="7. Markdown"
 FIX_MARKDOWN_ACTION="Fix"
 SCIENTIFIC_COPY_EDITOR_ACTION="Scientific Edit"
 STATE_ACTION="Update"
-CPP_PROMPTS_ACTION="7. C++"
+CPP_PROMPTS_ACTION="8. C++"
 FIX_COMPILER_ACTION="Fix Compiler / Syntax Issues"
 REFACTOR_ACTION="Refactor (Clean Code & Modern C++)"
 REWRITE_ACTION="Rewrite from Scratch"
-CFD_PROMPTS_ACTION="8. CFD"
+CFD_PROMPTS_ACTION="9. CFD"
 FIX_LOGIC_ACTION="Fix Logic / CFD Implementation"
-FILE_OPERATIONS_PROMPTS_ACTION="9. File Operations"
+FILE_OPERATIONS_PROMPTS_ACTION="10. File Operations"
 SYNC_ADAPT_ACTION="Sync"
 BACKUP_FILE_ACTION="Backup File"
 RESTORE_FILE_ACTION="Restore Files"
 DELETE_BRANCH_ACTION="Delete Current Branch"
-GIT_PROMPTS_ACTION="1. Git Prompts"
-MAIN_PROJECT_PROMPTS_ACTION="2. Prompts"
+MAIN_PROJECT_PROMPTS_ACTION="1. Prompts"
 THEORY_GUIDE_INDEX_ACTION="Theory Guide Sections"
 RESTORE_HIDDEN_PROMPTS_ACTION="Restore Hidden Prompts"
 PROJECT_PIPELINE_ACTION="ApexFVM: The 5-Stage C++ Performance Pipeline for Project"
 CLASS_PIPELINE_ACTION="The 3-Stage C++ Performance Pipeline for Class"
 FUNCTION_PIPELINE_ACTION="The 3-Stage C++ Performance Pipeline for Function"
-THEORY_GUIDE_PROMPTS_ACTION="10. Theory Guide Sections"
+THEORY_GUIDE_PROMPTS_ACTION="11. Theory Guide Sections"
 CREATE_THEORY_GUIDE_SECTIONS_ACTION="Create"
 UPDATE_THEORY_GUIDE_SECTIONS_ACTION="Update"
 TARGET_DESC=""
@@ -592,26 +602,46 @@ show_delete_named_branch_prompt() {
     copy_and_paste_prompt "$(make_delete_named_branch_prompt "$branch_name")"
 }
 
+run_git_prompt_operation() {
+    case "$1" in
+        git.commit_changes_cfd) copy_and_paste_prompt "$(make_commit_changes_prompt)" ;;
+        git.commit_changes) copy_and_paste_prompt "$(make_commit_prompt)" ;;
+        git.push_commits) copy_and_paste_prompt "$(make_push_commits_prompt)" ;;
+        git.remove) show_remove_prompt ;;
+        git.rename) show_rename_prompt ;;
+        git.move) show_move_prompt ;;
+        git.create_branch) show_create_branch_prompt ;;
+        git.switch_branch) show_switch_branch_prompt ;;
+        git.delete_current_branch) show_delete_branch_message ;;
+        git.delete_named_branch) show_delete_named_branch_prompt ;;
+        *) return 1 ;;
+    esac
+}
+
 show_git_prompts_menu() {
     local chosen_action
 
-    chosen_action=$(
-        printf '%s\n' "1. Commit Changes (CFD)" "2. Commit Changes" "3. Push Commits" "4. Remove" "5. Rename" "6. Move" "7. Create New Branch" "8. Switch Branch" "9. $DELETE_BRANCH_ACTION" "10. Delete Branch" |
-            rofi -dmenu -i -no-custom -p "Git Prompts:" -matching fuzzy
-    )
+    chosen_action=$(show_prompt_submenu "$GIT_PROMPTS_ACTION:" \
+        "$GIT_COMMIT_CFD_ACTION" "$GIT_COMMIT_ACTION" "$GIT_PUSH_ACTION" \
+        "$GIT_REMOVE_ACTION" "$GIT_RENAME_ACTION" "$GIT_MOVE_ACTION" \
+        "$GIT_CREATE_BRANCH_ACTION" "$GIT_SWITCH_BRANCH_ACTION" \
+        "$GIT_DELETE_CURRENT_BRANCH_ACTION" "$GIT_DELETE_NAMED_BRANCH_ACTION") || return 0
+    handle_prompt_submenu_selection "$chosen_action"
+    case "$?" in 2) return 2 ;; 3) return 0 ;; esac
 
     case "$chosen_action" in
-        "1. Commit Changes (CFD)") copy_and_paste_prompt "$(make_commit_changes_prompt)" ;;
-        "2. Commit Changes") copy_and_paste_prompt "$(make_commit_prompt)" ;;
-        "3. Push Commits") copy_and_paste_prompt "$(make_push_commits_prompt)" ;;
-        "4. Remove") show_remove_prompt ;;
-        "5. Rename") show_rename_prompt ;;
-        "6. Move") show_move_prompt ;;
-        "7. Create New Branch") show_create_branch_prompt ;;
-        "8. Switch Branch") show_switch_branch_prompt ;;
-        "9. $DELETE_BRANCH_ACTION") show_delete_branch_message ;;
-        "10. Delete Branch") show_delete_named_branch_prompt ;;
+        "$GIT_COMMIT_CFD_ACTION") run_git_prompt_operation git.commit_changes_cfd; return 2 ;;
+        "$GIT_COMMIT_ACTION") run_git_prompt_operation git.commit_changes; return 2 ;;
+        "$GIT_PUSH_ACTION") run_git_prompt_operation git.push_commits; return 2 ;;
+        "$GIT_REMOVE_ACTION") run_git_prompt_operation git.remove; return 2 ;;
+        "$GIT_RENAME_ACTION") run_git_prompt_operation git.rename; return 2 ;;
+        "$GIT_MOVE_ACTION") run_git_prompt_operation git.move; return 2 ;;
+        "$GIT_CREATE_BRANCH_ACTION") run_git_prompt_operation git.create_branch; return 2 ;;
+        "$GIT_SWITCH_BRANCH_ACTION") run_git_prompt_operation git.switch_branch; return 2 ;;
+        "$GIT_DELETE_CURRENT_BRANCH_ACTION") run_git_prompt_operation git.delete_current_branch; return 2 ;;
+        "$GIT_DELETE_NAMED_BRANCH_ACTION") run_git_prompt_operation git.delete_named_branch; return 2 ;;
     esac
+    return 0
 }
 
 report_prompt_error() {
@@ -1101,6 +1131,21 @@ custom_prompt_storage() {
     done
 }
 
+custom_prompt_category_label() {
+    local category="$1" builtin_category
+    local -a reserved_categories=("$GIT_PROMPTS_ACTION" "$AGENTS_PROMPTS_ACTION" \
+        "$FILEPATH_PROMPTS_ACTION" "$STATE_PROMPTS_ACTION" "$AGENT_REPORT_PROMPTS_ACTION" \
+        "$TASK_PLAN_PROMPTS_ACTION" "$MARKDOWN_PROMPTS_ACTION" "$CPP_PROMPTS_ACTION" \
+        "$CFD_PROMPTS_ACTION" "$FILE_OPERATIONS_PROMPTS_ACTION" "$THEORY_GUIDE_PROMPTS_ACTION")
+    for builtin_category in "${reserved_categories[@]}"; do
+        if [[ "$category" == "$builtin_category" ]]; then
+            printf 'Custom — %s' "$category"
+            return 0
+        fi
+    done
+    printf '%s' "$category"
+}
+
 load_custom_prompts() {
     local id category64 name64 targets target_source references reference_source body64 extra category name
     CUSTOM_IDS=(); CUSTOM_CATEGORIES=(); CUSTOM_NAMES=(); CUSTOM_RECORDS=()
@@ -1114,7 +1159,7 @@ load_custom_prompts() {
         [[ -n "$id" && -n "$category64" && -n "$name64" && -n "$body64" && -z "$extra" ]] || { report_prompt_error "Invalid saved prompt record."; return 1; }
         category=$(printf '%s' "$category64" | base64 -d) && name=$(printf '%s' "$name64" | base64 -d) || { report_prompt_error "Invalid saved prompt name or category."; return 1; }
         [[ -n "$category" && -n "$name" && "$category$name" != *$'\n'* ]] || { report_prompt_error "Invalid saved prompt name or category."; return 1; }
-        CUSTOM_IDS+=("$id"); CUSTOM_CATEGORIES+=("$category"); CUSTOM_NAMES+=("$name")
+        CUSTOM_IDS+=("$id"); CUSTOM_CATEGORIES+=("$(custom_prompt_category_label "$category")"); CUSTOM_NAMES+=("$name")
         CUSTOM_RECORDS+=("$id"$'\t'"$category64"$'\t'"$name64"$'\t'"$targets"$'\t'"$target_source"$'\t'"$references"$'\t'"$reference_source"$'\t'"$body64")
     done < "$CUSTOM_PROMPT_DB"
 }
@@ -1126,6 +1171,8 @@ decode_prompt_body() {
 
 builtin_prompt_ids() {
     printf '%s\n' \
+        git.commit_changes_cfd git.commit_changes git.push_commits git.remove git.rename git.move \
+        git.create_branch git.switch_branch git.delete_current_branch git.delete_named_branch \
         agents.update filepath.create_update state.create state.update \
         agent_report.create task_plan.create task_plan.execute \
         theory_sections.create theory_sections.update \
@@ -1145,6 +1192,16 @@ builtin_prompt_definition() {
     PROMPT_DEF_BODY=""
 
     case "$prompt_id" in
+        git.commit_changes_cfd) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_COMMIT_CFD_ACTION"; PROMPT_DEF_BODY=$(make_commit_changes_prompt) ;;
+        git.commit_changes) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_COMMIT_ACTION"; PROMPT_DEF_BODY=$(make_commit_prompt) ;;
+        git.push_commits) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_PUSH_ACTION"; PROMPT_DEF_BODY=$(make_push_commits_prompt) ;;
+        git.remove) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_REMOVE_ACTION"; PROMPT_DEF_BODY='Safely remove the selected file using `git rm` so Git properly stages the deletion, and verify with `git status`.' ;;
+        git.rename) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_RENAME_ACTION"; PROMPT_DEF_BODY='Rename the selected file using `git mv` so Git tracks the rename without losing history. Then verify with `git status`.' ;;
+        git.move) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_MOVE_ACTION"; PROMPT_DEF_BODY='Move the selected file using `git mv` so Git tracks the move without losing history. Then verify with `git status`.' ;;
+        git.create_branch) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_CREATE_BRANCH_ACTION"; PROMPT_DEF_BODY=$(make_create_branch_prompt '<branch name>') ;;
+        git.switch_branch) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_SWITCH_BRANCH_ACTION"; PROMPT_DEF_BODY=$(make_switch_branch_prompt '<branch name>') ;;
+        git.delete_current_branch) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_DELETE_CURRENT_BRANCH_ACTION"; PROMPT_DEF_BODY=$(make_delete_branch_message) ;;
+        git.delete_named_branch) PROMPT_DEF_CATEGORY="$GIT_PROMPTS_ACTION"; PROMPT_DEF_NAME="$GIT_DELETE_NAMED_BRANCH_ACTION"; PROMPT_DEF_BODY=$(make_delete_named_branch_prompt '<branch name>') ;;
         agents.update) PROMPT_DEF_CATEGORY="$AGENTS_PROMPTS_ACTION"; PROMPT_DEF_NAME="$AGENTS_ACTION"; PROMPT_DEF_BODY=$(make_agents_prompt) ;;
         filepath.create_update) PROMPT_DEF_CATEGORY="$FILEPATH_PROMPTS_ACTION"; PROMPT_DEF_NAME="$LIST_ACTION"; PROMPT_DEF_BODY=$(make_list_prompt) ;;
         state.create) PROMPT_DEF_CATEGORY="$STATE_PROMPTS_ACTION"; PROMPT_DEF_NAME="$CREATE_STATE_ACTION"; PROMPT_DEF_BODY=$(make_create_state_prompt) ;;
@@ -1390,6 +1447,21 @@ apply_builtin_prompt_override() {
         IFS=$'\t' read -r id category64 name64 PROMPT_DEF_TARGETS PROMPT_DEF_TARGET_SOURCE \
             PROMPT_DEF_REFERENCES PROMPT_DEF_REFERENCE_SOURCE PROMPT_DEF_BODY <<< "${BUILTIN_OVERRIDE_RECORDS[index]}"
         PROMPT_DEF_CATEGORY=$(printf '%s' "$category64" | base64 -d) || return 1
+        # The old numeric prefixes were part of persisted override categories.
+        # Carry an override that still names its built-in's old default along
+        # with that built-in after the category renumbering.
+        case "$PROMPT_DEF_CATEGORY:$PROMPT_DEF_DEFAULT_CATEGORY" in
+            '1. AGENTS.md:2. AGENTS.md') PROMPT_DEF_CATEGORY="$AGENTS_PROMPTS_ACTION" ;;
+            '2. FILEPATH.md:3. FILEPATH.md') PROMPT_DEF_CATEGORY="$FILEPATH_PROMPTS_ACTION" ;;
+            '3. STATE.md:4. STATE.md') PROMPT_DEF_CATEGORY="$STATE_PROMPTS_ACTION" ;;
+            '4. AGENT_REPORT.md:5. AGENT_REPORT.md') PROMPT_DEF_CATEGORY="$AGENT_REPORT_PROMPTS_ACTION" ;;
+            '5. TASK_PLAN.md:6. TASK_PLAN.md') PROMPT_DEF_CATEGORY="$TASK_PLAN_PROMPTS_ACTION" ;;
+            '6. Markdown:7. Markdown') PROMPT_DEF_CATEGORY="$MARKDOWN_PROMPTS_ACTION" ;;
+            '7. C++:8. C++') PROMPT_DEF_CATEGORY="$CPP_PROMPTS_ACTION" ;;
+            '8. CFD:9. CFD') PROMPT_DEF_CATEGORY="$CFD_PROMPTS_ACTION" ;;
+            '9. File Operations:10. File Operations') PROMPT_DEF_CATEGORY="$FILE_OPERATIONS_PROMPTS_ACTION" ;;
+            '10. Theory Guide Sections:11. Theory Guide Sections') PROMPT_DEF_CATEGORY="$THEORY_GUIDE_PROMPTS_ACTION" ;;
+        esac
         PROMPT_DEF_NAME=$(printf '%s' "$name64" | base64 -d) || return 1
         PROMPT_DEF_BODY=$(decode_prompt_body "$PROMPT_DEF_BODY" && printf '\034') || return 1
         PROMPT_DEF_BODY="${PROMPT_DEF_BODY%$'\034'}"
@@ -1541,7 +1613,7 @@ list_prompt_categories() {
     load_builtin_prompt_hidden || return 1
     PROMPT_CATEGORIES=()
     local category existing found prompt_id
-    local -a standard_categories=("$AGENTS_PROMPTS_ACTION" "$FILEPATH_PROMPTS_ACTION" \
+    local -a standard_categories=("$GIT_PROMPTS_ACTION" "$AGENTS_PROMPTS_ACTION" "$FILEPATH_PROMPTS_ACTION" \
         "$STATE_PROMPTS_ACTION" "$AGENT_REPORT_PROMPTS_ACTION" "$TASK_PLAN_PROMPTS_ACTION" \
         "$MARKDOWN_PROMPTS_ACTION" "$CPP_PROMPTS_ACTION" "$CFD_PROMPTS_ACTION" \
         "$FILE_OPERATIONS_PROMPTS_ACTION" "$THEORY_GUIDE_PROMPTS_ACTION")
@@ -1893,10 +1965,25 @@ show_prompt_submenu() {
 }
 
 handle_prompt_submenu_selection() {
-    local selection="$1"
+    local selection="$1" prompt_id
     case "$selection" in
         $'\034CATEGORY_CHANGED') return 3 ;;
-        $'\034BUILTIN\034'*) run_builtin_prompt_override "${selection#$'\034BUILTIN\034'}"; return 2 ;;
+        $'\034BUILTIN\034'*)
+            prompt_id="${selection#$'\034BUILTIN\034'}"
+            if [[ "$prompt_id" == git.* ]] && load_builtin_prompt_overrides && \
+                builtin_prompt_definition "$prompt_id" && apply_builtin_prompt_override "$prompt_id"; then
+                if [[ "$PROMPT_DEF_BODY" == "$PROMPT_DEF_DEFAULT_BODY" &&
+                      "$PROMPT_DEF_TARGETS" == "$PROMPT_DEF_DEFAULT_TARGETS" &&
+                      "$PROMPT_DEF_TARGET_SOURCE" == "$PROMPT_DEF_DEFAULT_TARGET_SOURCE" &&
+                      "$PROMPT_DEF_REFERENCES" == "$PROMPT_DEF_DEFAULT_REFERENCES" &&
+                      "$PROMPT_DEF_REFERENCE_SOURCE" == "$PROMPT_DEF_DEFAULT_REFERENCE_SOURCE" ]]; then
+                    run_git_prompt_operation "$prompt_id"
+                    return 2
+                fi
+            fi
+            run_builtin_prompt_override "$prompt_id"
+            return 2
+            ;;
         $'\034'*) run_saved_prompt "${selection#$'\034'}"; return 2 ;;
         *) return 0 ;;
     esac
@@ -2177,6 +2264,11 @@ show_main_project_prompts_menu() {
             restore_hidden_prompt_menu || return 0
             continue
         fi
+        if [[ "$chosen_action" == "$GIT_PROMPTS_ACTION" ]]; then
+            show_git_prompts_menu
+            [[ "$?" -eq 2 ]] && return 0
+            continue
+        fi
         if [[ "$chosen_action" == "$AGENTS_PROMPTS_ACTION" ]]; then
             show_agents_prompts_menu
             [[ "$?" -eq 2 ]] && return 0
@@ -2428,14 +2520,11 @@ show_move_prompt() {
 
 if [[ -z "$FILE_PATH" ]]; then
 
-    # The no-list route follows the file-operation definitions so Git actions
-    # can use their manual path-entry fallback.
     CHOSEN_NO_LIST_ACTION=$(
-        printf '%s\n' "$GIT_PROMPTS_ACTION" "$MAIN_PROJECT_PROMPTS_ACTION" |
+        printf '%s\n' "$MAIN_PROJECT_PROMPTS_ACTION" |
             rofi -dmenu -i -no-custom -p "No file list found:" -matching fuzzy
     )
     case "$CHOSEN_NO_LIST_ACTION" in
-        "$GIT_PROMPTS_ACTION") show_git_prompts_menu || exit 1 ;;
         "$MAIN_PROJECT_PROMPTS_ACTION") show_main_project_prompts_menu || exit 1 ;;
         *) exit 0 ;;
     esac
@@ -2456,24 +2545,21 @@ else
 fi
 select_root_files() {
     local -a items=()
-    items+=("$GIT_PROMPTS_ACTION" "$MAIN_PROJECT_PROMPTS_ACTION")
+    items+=("$MAIN_PROJECT_PROMPTS_ACTION")
     while IFS= read -r line; do
         [[ -n "$line" ]] && items+=("$line")
     done <<< "$FILE_MENU_LIST"
 
     printf '%s\n' "${items[@]}" |
-        rofi -dmenu -i -no-custom -multi-select -multi-start 2 \
+        rofi -dmenu -i -no-custom -multi-select -multi-start 1 \
             -group "root files" -p "Select File or Action:" -matching normal
 }
 
 # The initial mixed menu uses the shared multi-selection controller for file
-# rows while Git and Prompts remain ordinary single-choice rows.
+# rows while Prompts remains an ordinary single-choice row.
 SELECTED_LINES=$(select_root_files) || exit 0
 [[ -n "$SELECTED_LINES" ]] || exit 0
-if [[ "$SELECTED_LINES" == "$GIT_PROMPTS_ACTION" ]]; then
-    show_git_prompts_menu || exit 1
-    exit 0
-elif [[ "$SELECTED_LINES" == "$MAIN_PROJECT_PROMPTS_ACTION" ]]; then
+if [[ "$SELECTED_LINES" == "$MAIN_PROJECT_PROMPTS_ACTION" ]]; then
     show_main_project_prompts_menu || exit 1
     [[ "$PIPELINE_SELECTED" -eq 1 ]] || exit 0
 else

@@ -240,23 +240,30 @@ def run_window(script):
             self.entry.connect('key-press-event', self.key_pressed)
             self.entry.connect('changed', self.filter_changed)
             box.pack_start(self.entry, False, False, 0)
-            self.model = Gtk.ListStore(str, int, str, str)
+            # Gtk's default GROW_ONLY sizing keeps the width of the longest
+            # row from an earlier menu.  A large project inventory can then
+            # push prompt actions beyond the visible viewport after a root
+            # switch, so size the prompt column from the current model.
+            self.model = Gtk.ListStore(str, int, str, str, str, str)
             self.view = Gtk.TreeView(model=self.model)
             self.view.set_headers_visible(False)
             self.prompt_column = Gtk.TreeViewColumn('', Gtk.CellRendererText(), text=0)
+            self.prompt_column.set_sizing(Gtk.TreeViewColumnSizing.AUTOSIZE)
             self.prompt_column.set_expand(True)
             self.view.append_column(self.prompt_column)
             edit_renderer = Gtk.CellRendererText()
             edit_renderer.set_property('foreground', '#3465a4')
             edit_renderer.set_padding(5, 2)
             self.edit_column = Gtk.TreeViewColumn('', edit_renderer, text=2)
-            self.edit_column.set_sizing(Gtk.TreeViewColumnSizing.AUTOSIZE)
+            self.edit_column.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
+            self.edit_column.set_fixed_width(68)
             self.view.append_column(self.edit_column)
             delete_renderer = Gtk.CellRendererText()
             delete_renderer.set_property('foreground', '#a40000')
             delete_renderer.set_padding(5, 2)
             self.delete_column = Gtk.TreeViewColumn('', delete_renderer, text=3)
-            self.delete_column.set_sizing(Gtk.TreeViewColumnSizing.AUTOSIZE)
+            self.delete_column.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
+            self.delete_column.set_fixed_width(82)
             self.view.append_column(self.delete_column)
             self.view.connect('key-press-event', self.key_pressed)
             self.view.connect('button-press-event', self.prompt_action_button_press)
@@ -445,12 +452,26 @@ def run_window(script):
             self.final_summary = args[args.index('-summary') + 1] if '-summary' in args else ''
             self.custom = '-no-custom' not in args
             self.fuzzy = '-matching' in args and args[args.index('-matching') + 1] == 'fuzzy'
+            self.prompt_edit_records_by_row = {}
             self.prompt_edit_records = {}
             if '-prompt-edit-records' in args:
+                parsed_records = []
                 for record_line in args[args.index('-prompt-edit-records') + 1].splitlines():
                     record = decode_prompt_edit_record(record_line)
-                    if record:
-                        self.prompt_edit_records[record['row']] = record
+                    if (record and record['kind'] in ('custom', 'builtin') and record['id'] and
+                            0 <= record['row'] < len(request['items'])):
+                        parsed_records.append(record)
+                row_counts = {}
+                identity_counts = {}
+                for record in parsed_records:
+                    key = (record['kind'], record['id'])
+                    row_counts[record['row']] = row_counts.get(record['row'], 0) + 1
+                    identity_counts[key] = identity_counts.get(key, 0) + 1
+                for record in parsed_records:
+                    key = (record['kind'], record['id'])
+                    if row_counts[record['row']] == 1 and identity_counts[key] == 1:
+                        self.prompt_edit_records_by_row[record['row']] = record
+                        self.prompt_edit_records[key] = record
             self.prompt_edit_categories = []
             if '-prompt-edit-categories' in args:
                 try:
@@ -466,7 +487,10 @@ def run_window(script):
                 self.prompt_action_rows = {
                     int(row) for row in action_rows
                     if row.isdigit() and int(row) < len(request['items'])
-                }
+                } & set(self.prompt_edit_records_by_row)
+            show_prompt_actions = bool(self.prompt_action_rows)
+            self.edit_column.set_visible(show_prompt_actions)
+            self.delete_column.set_visible(show_prompt_actions)
             self.prompt_action_press = None
             self.label.set_text(self.title)
             if self.multi:
@@ -519,14 +543,18 @@ def run_window(script):
                 display = (self.multi_selection.display(index)
                            if self.multi and index >= self.multi_start else item)
                 has_prompt_actions = index in self.prompt_action_rows
+                record = self.prompt_edit_records_by_row.get(index)
                 row = self.model.append([
                     display, index,
                     '[Edit]' if has_prompt_actions else '',
                     '[Delete]' if has_prompt_actions else '',
+                    record['kind'] if has_prompt_actions else '',
+                    record['id'] if has_prompt_actions else '',
                 ])
                 value = str(index) if self.by_index else item
                 if preferred == (index if self.multi else value):
                     match_row = row
+            self.view.columns_autosize()
             selection = self.view.get_selection()
             if match_row is not None:
                 selection.select_iter(match_row)
@@ -578,10 +606,11 @@ def run_window(script):
             else:
                 return None
             model_iter = self.model.get_iter(path)
-            index = int(self.model[model_iter][1])
-            if index not in self.prompt_action_rows:
+            kind, prompt_id = self.model[model_iter][4], self.model[model_iter][5]
+            identity = (kind, prompt_id)
+            if not kind or not prompt_id or identity not in self.prompt_edit_records:
                 return None
-            return path.to_string(), index, action
+            return identity, action
 
         def prompt_action_button_press(self, _view, event):
             if event.button != 1:
@@ -602,12 +631,12 @@ def run_window(script):
                 return True
             released = self.prompt_action_at(event.x, event.y)
             if released == pressed:
-                _path, index, action = pressed
-                self.show_prompt_action(action, self.request['items'][index], index)
+                identity, action = pressed
+                self.show_prompt_action(action, identity)
             return True
 
-        def show_prompt_action(self, action, name, index=None):
-            record = self.prompt_edit_records.get(index)
+        def show_prompt_action(self, action, identity):
+            record = self.prompt_edit_records.get(identity)
             if action == 'Edit' and record:
                 self.edit_prompt_dialog(record)
                 return
@@ -626,7 +655,7 @@ def run_window(script):
             dialog = Gtk.MessageDialog(
                 transient_for=self, flags=Gtk.DialogFlags.MODAL,
                 message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK,
-                text=f'{action} clicked for: {name}')
+                text=f'{action} clicked for: {record["name"] if record else "unknown prompt"}')
             dialog.run()
             dialog.destroy()
 

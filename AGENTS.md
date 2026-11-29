@@ -59,6 +59,8 @@ Git history contains multiple commits, with many messages using a `type(scope): 
 
 Prompt-row Edit persistently changes a saved definition. A custom prompt edit replaces the record with the same stable ID and preserves other records; name, category, target and reference settings, and body can all change. The shell reloads the saved records after a successful edit and rebuilds the menu, so moved prompts appear in their new category and row indexes refer to the current entries.
 
+Prompt-row controls must resolve the clicked prompt by its captured `(kind, stable ID)` identity. Do not use a filtered display position or a row index from an earlier menu as the identity: filtering, menu rebuilds, and project-root switches can change row positions. Rebuild the row-to-identity mapping from each menu request, and expose controls only for records with a valid kind and non-empty ID whose row and identity mappings are unambiguous.
+
 Editing a built-in prompt writes a user-local override keyed by the built-in prompt ID. The override's name, category, target and reference settings, and body take precedence when building the menu and running that prompt. The base prompt definition in prompt_picker.sh remains unchanged. Reset to Default fills the editor with the base definition and removes the override only when the user saves; canceling the dialog leaves it stored. The inline prompt-row **[Edit]** control is the only workflow for changing prompt definitions and bodies.
 
 ## Prompt Delete and Restore Behavior

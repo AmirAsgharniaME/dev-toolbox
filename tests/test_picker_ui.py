@@ -277,6 +277,42 @@ class PromptDeleteFlowTests(unittest.TestCase):
         self.assertIn('-prompt-actions', submenu['arguments'])
         self.assertIn('Named Prompt', submenu['items'])
 
+    def test_custom_edit_replaces_only_the_record_with_its_stable_id(self):
+        config = self.make_no_list_config()
+        self.addCleanup(config.cleanup)
+        db = Path(config.name) / 'prompt-picker' / 'custom-prompts.tsv'
+        db.parent.mkdir()
+        first = self.custom_record('custom-1', 'Test Category', 'First Prompt', 'first body')
+        sibling = self.custom_record('custom-2', 'Test Category', 'Sibling Prompt', 'sibling body')
+        db.write_text(first + '\n' + sibling + '\n')
+        state = {'edited': False, 'opened': False}
+        # The ID follows the kind in the editor response; use the wire format
+        # emitted by the GTK Edit dialog so this exercises the persistence path.
+        edited = '\x1cEDIT\x1c' + '\t'.join((
+            'custom', 'custom-1', self.encoded('Test Category'),
+            self.encoded('Renamed Prompt'), 'No', '-', 'No', '-',
+            self.encoded('updated body'), 'Save'))
+
+        def choose(request_data, _index):
+            title = self.menu_title(request_data)
+            if title == 'No file list found:':
+                return '1. Prompts'
+            if (title == 'Prompts:' and 'Test Category' in request_data['items'] and
+                    not state['opened']):
+                state['opened'] = True
+                return 'Test Category'
+            if title == 'Test Category:' and not state['edited']:
+                state['edited'] = True
+                return edited
+            return None
+
+        requests, _process = self.run_picker(config.name, choose)
+        menus = [item for item in requests if self.menu_title(item) == 'Test Category:']
+        self.assertEqual(len(menus), 2)
+        self.assertCountEqual(menus[-1]['items'], ['Renamed Prompt', 'Sibling Prompt'])
+        self.assertCountEqual(db.read_text().splitlines(), [self.custom_record(
+            'custom-1', 'Test Category', 'Renamed Prompt', 'updated body'), sibling])
+
     def test_custom_delete_preserves_sibling_and_refreshes_menu(self):
         config = self.make_no_list_config()
         self.addCleanup(config.cleanup)

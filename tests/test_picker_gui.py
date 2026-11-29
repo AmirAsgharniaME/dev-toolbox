@@ -28,6 +28,19 @@ class PickerGuiTests(unittest.TestCase):
                 f'MD | {name.title()} Entry | {name}.md\n'
                 f'PY | {name.title()} Script | {name}.py\n')
             self.children.append(subprocess.Popen(['sleep', '60'], cwd=project))
+        project_roots = ()
+        if 'prompt_controls' in self._testMethodName:
+            project_roots = (
+                ('dev-toolbox', ROOT),
+                ('cfd-toolkit', ROOT.parent / 'cfd_workspace' / 'cfd-toolkit'),
+            )
+        for name, available_root in project_roots:
+            if not (available_root / 'FILEPATH.md').is_file():
+                available_root = self.root / name
+                available_root.mkdir()
+                (available_root / 'FILEPATH.md').write_text(
+                    f'MD | {name.title()} Entry | {name}.md\n')
+            self.children.append(subprocess.Popen(['sleep', '60'], cwd=available_root))
         bindir = self.root / 'bin'
         bindir.mkdir()
         (bindir / 'xdotool').write_text(
@@ -92,6 +105,67 @@ class PickerGuiTests(unittest.TestCase):
                 return
             time.sleep(.05)
         self.fail('menu did not appear: ' + text + '\n' + self.log_path.read_text())
+
+    def menu_count(self, text):
+        return self.log_path.read_text().count(text)
+
+    def click_prompt_action(self, action):
+        self.xdo('windowsize', self.win, '760', '500')
+        self.xdo('windowmove', self.win, '100', '100')
+        self.xdo('windowactivate', '--sync', self.win)
+        time.sleep(.3)
+        geometry = self.xdo('getwindowgeometry', '--shell', self.win).stdout
+        values = dict(line.split('=', 1) for line in geometry.splitlines() if '=' in line)
+        x_offset = 128 if action == 'Edit' else 42
+        self.xdo('mousemove', '--window', self.win,
+                 str(int(values['WIDTH']) - x_offset), '110')
+        self.xdo('click', '1')
+
+    def wait_dialog(self, title=None):
+        seen = set()
+        for _ in range(80):
+            found = self.xdo('search', '--onlyvisible', '--pid', str(self.app.pid))
+            for window in found.stdout.splitlines():
+                if window == self.win:
+                    continue
+                window_title = self.xdo('getwindowname', window).stdout.strip()
+                seen.add(window_title)
+                if title is None or title in window_title:
+                    return window
+            time.sleep(.05)
+        self.fail(f'dialog did not appear: {title or "modal dialog"}; '
+                  f'visible windows: {sorted(seen)}\n{self.log_path.read_text()}')
+
+    def custom_prompt_record(self, prompt_id, category, name, body):
+        encode = lambda value: base64.b64encode(value.encode()).decode()
+        return '\t'.join((prompt_id, encode(category), encode(name), 'No', '-',
+                          'No', '-', encode(body)))
+
+    def open_project_prompt_category(self, project_name):
+        self.keys('ctrl+a')
+        self.type_text(project_name)
+        count = self.menu_count('MENU 1 Select File or Action:')
+        self.keys('Return')
+        self.wait_menu('MENU 1 Select File or Action:', count + 1)
+        self.type_text('1. Prompts')
+        count = self.menu_count('MENU 2 Prompts:')
+        self.keys('Return')
+        self.wait_menu('MENU 2 Prompts:', count + 1)
+        self.type_text('Root Switch Test')
+        count = self.menu_count('MENU 3 Root Switch Test:')
+        self.keys('Return')
+        self.wait_menu('MENU 3 Root Switch Test:', count + 1)
+
+    def back_to_project_picker(self):
+        count = self.menu_count('MENU 2 Prompts:')
+        self.keys('Left')
+        self.wait_menu('MENU 2 Prompts:', count + 1)
+        count = self.menu_count('MENU 1 Select File or Action:')
+        self.keys('Left')
+        self.wait_menu('MENU 1 Select File or Action:', count + 1)
+        count = self.menu_count('MENU 0 Select project inventory:')
+        self.keys('Left')
+        self.wait_menu('MENU 0 Select project inventory:', count + 1)
 
     def test_back_change_inventory_forward_and_confirm(self):
         self.keys('Left', 'Down', 'Up', 'Right')
@@ -278,6 +352,111 @@ class PickerGuiTests(unittest.TestCase):
         self.keys('Escape')
         output, _ = self.app.communicate(timeout=5)
         self.assertEqual(output, '')
+
+    def test_prompt_controls_survive_root_switches_and_use_current_prompt_ids(self):
+        store = self.root / 'config' / 'prompt-picker'
+        store.mkdir(parents=True)
+        records = [
+            self.custom_prompt_record('delete-cfd', 'Root Switch Test',
+                                      'Delete CFD', 'delete cfd body'),
+            self.custom_prompt_record('edit-cfd', 'Root Switch Test',
+                                      'Edit CFD', 'edit cfd body'),
+            self.custom_prompt_record('delete-dev', 'Root Switch Test',
+                                      'Delete Dev', 'delete dev body'),
+            self.custom_prompt_record('edit-dev', 'Root Switch Test',
+                                      'Edit Dev', 'edit dev body'),
+        ]
+        database = store / 'custom-prompts.tsv'
+        database.write_text('\n'.join(records) + '\n')
+
+        # Open cfd-toolkit first, exercise both controls, then switch to
+        # dev-toolbox and repeat the operations after the menu has been rebuilt.
+        self.open_project_prompt_category('cfd-toolkit')
+        self.type_text('Edit CFD')
+        self.click_prompt_action('Edit')
+        self.wait_dialog('Edit Prompt: Edit CFD')
+        self.keys('Escape')
+
+        self.keys('ctrl+a')
+        self.type_text('Delete CFD')
+        count = self.menu_count('MENU 3 Root Switch Test:')
+        self.click_prompt_action('Delete')
+        self.wait_dialog()
+        self.keys('Tab', 'Return')
+        self.wait_menu('MENU 3 Root Switch Test:', count + 1)
+        remaining = database.read_text().splitlines()
+        self.assertNotIn(records[0], remaining)
+        self.assertIn(records[1], remaining)
+        self.assertIn(records[2], remaining)
+        self.assertIn(records[3], remaining)
+
+        # Filtering leaves only the named row visible.  The edit action must
+        # still open the record associated with its stable ID.
+        self.type_text('Edit CFD')
+        self.click_prompt_action('Edit')
+        self.wait_dialog('Edit Prompt: Edit CFD')
+        self.keys('Escape')
+
+        self.back_to_project_picker()
+        self.open_project_prompt_category('dev-toolbox')
+        self.type_text('Edit Dev')
+        self.click_prompt_action('Edit')
+        self.wait_dialog('Edit Prompt: Edit Dev')
+        self.keys('Escape')
+
+        self.keys('ctrl+a')
+        self.type_text('Delete Dev')
+        count = self.menu_count('MENU 3 Root Switch Test:')
+        self.click_prompt_action('Delete')
+        self.wait_dialog()
+        self.keys('Tab', 'Return')
+        self.wait_menu('MENU 3 Root Switch Test:', count + 1)
+        remaining = database.read_text().splitlines()
+        self.assertIn(records[1], remaining)
+        self.assertNotIn(records[2], remaining)
+        self.assertIn(records[3], remaining)
+
+        # Switch back and forth repeatedly; the remaining controls must keep
+        # resolving to their own records after filtering and refreshes.
+        self.back_to_project_picker()
+        self.open_project_prompt_category('cfd-toolkit')
+        self.type_text('Edit CFD')
+        self.click_prompt_action('Edit')
+        self.wait_dialog('Edit Prompt: Edit CFD')
+        self.keys('Escape')
+        self.back_to_project_picker()
+        self.open_project_prompt_category('dev-toolbox')
+        self.type_text('Edit Dev')
+        self.click_prompt_action('Edit')
+        self.wait_dialog('Edit Prompt: Edit Dev')
+        self.keys('Escape')
+        self.assertEqual(database.read_text().splitlines(), [records[1], records[3]])
+
+    def test_prompt_controls_work_when_dev_toolbox_is_opened_first(self):
+        store = self.root / 'config' / 'prompt-picker'
+        store.mkdir(parents=True)
+        edit_dev = self.custom_prompt_record(
+            'edit-dev-first', 'Root Switch Test', 'Edit Dev First', 'dev body')
+        delete_cfd = self.custom_prompt_record(
+            'delete-cfd-second', 'Root Switch Test', 'Delete CFD Second', 'cfd body')
+        database = store / 'custom-prompts.tsv'
+        database.write_text(edit_dev + '\n' + delete_cfd + '\n')
+
+        self.open_project_prompt_category('dev-toolbox')
+        self.type_text('Edit Dev First')
+        self.click_prompt_action('Edit')
+        self.wait_dialog('Edit Prompt: Edit Dev First')
+        self.keys('Escape')
+
+        self.back_to_project_picker()
+        self.open_project_prompt_category('cfd-toolkit')
+        self.type_text('Delete CFD Second')
+        count = self.menu_count('MENU 3 Root Switch Test:')
+        self.click_prompt_action('Delete')
+        self.wait_dialog()
+        self.keys('Tab', 'Return')
+        self.wait_menu('MENU 3 Root Switch Test:', count + 1)
+        self.assertEqual(database.read_text(), edit_dev + '\n')
 
 
 if __name__ == '__main__':
